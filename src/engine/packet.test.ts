@@ -14,6 +14,7 @@ import {
   parseJourneyProofs,
   parsePriorRequest,
   parseVerdict,
+  acceptanceMatrixText,
   parseWorkOrder,
   publishedHandoff,
   citesQuery,
@@ -240,6 +241,13 @@ describe("work order", () => {
 
   it("rejects a packet that does not cite an invariant", () => {
     assert.equal(parseWorkOrder("**Verdict:** BUILDABLE\n**Repos:** `api`"), null);
+  });
+
+  it("keeps the first text that is an acceptance matrix", () => {
+    const handoff = "<!-- GROUNDING_HANDOFF\nVERDICT: ALREADY SHIPPED\nCOMMENT:\nTrunk already has the fix.\nGROUNDING_HANDOFF -->";
+    assert.equal(acceptanceMatrixText([handoff, PACKET]), PACKET);
+    assert.equal(acceptanceMatrixText([PACKET, handoff]), PACKET);
+    assert.equal(acceptanceMatrixText([handoff, "no packet"]), null);
   });
 
   it("reads a GROUNDING_HANDOFF packet and ignores a bare mention of BUILDABLE", () => {
