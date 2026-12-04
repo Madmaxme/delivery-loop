@@ -4377,6 +4377,8 @@ describe("ci fix limit", () => {
       assert.equal(childEnv?.DELIVERY_LOOP_GIT_ASKPASS, askpass);
       assert.equal(childEnv?.GIT_TERMINAL_PROMPT, "0");
       assert.equal(childEnv?.DELIVERY_LOOP_GIT_PASSWORD, "stage-git-token");
+      assert.equal(childEnv?.GH_TOKEN, "stage-git-token");
+      assert.equal(childEnv?.GITHUB_TOKEN, "stage-git-token");
       if (command.startsWith("promote-")) return { status: 0, stdout: "" };
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
       return {
@@ -4394,6 +4396,45 @@ describe("ci fix limit", () => {
     } finally {
       if (previous === undefined) delete process.env.GH_TOKEN;
       else process.env.GH_TOKEN = previous;
+    }
+  });
+
+  it("sends the minted stage password as GH_TOKEN", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.pack = {
+      ...pack,
+      identity: "mint",
+      promotionStages: [
+        { id: "stage-one", target: "green-ring", authorization: "deliver", promoteCommand: "promote-one", repos: ["api"], verifyCommand: "verify-one" },
+      ],
+    };
+    const previousToken = process.env.GH_TOKEN;
+    const previousMint = process.env.DELIVERY_LOOP_GITHUB_MINT;
+    process.env.GH_TOKEN = "stale-parent-token";
+    process.env.DELIVERY_LOOP_GITHUB_MINT = "node -e \"process.stdout.write(JSON.stringify({token:'fresh-installation-token',expires_at:'2099-01-01T00:00:00.000Z'}))\"";
+    env.deps.runPackCommand = (command, _cwd, stdin, childEnv) => {
+      assert.equal(childEnv?.GH_TOKEN, "fresh-installation-token");
+      assert.equal(childEnv?.GITHUB_TOKEN, "fresh-installation-token");
+      assert.equal(childEnv?.DELIVERY_LOOP_GIT_PASSWORD, "fresh-installation-token");
+      if (command.startsWith("promote-")) return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return {
+        status: 0,
+        stdout: receiptFor({
+          stageId: input.stageId,
+          target: input.target,
+          criteriaRevision: input.criteriaRevision ?? "",
+          deployed: input.landedShas ?? [],
+        }),
+      };
+    };
+    try {
+      await runTicket(env.deps, ticket());
+    } finally {
+      if (previousToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = previousToken;
+      if (previousMint === undefined) delete process.env.DELIVERY_LOOP_GITHUB_MINT;
+      else process.env.DELIVERY_LOOP_GITHUB_MINT = previousMint;
     }
   });
 
