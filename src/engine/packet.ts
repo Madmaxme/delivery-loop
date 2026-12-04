@@ -232,6 +232,17 @@ export function parseWorkOrder(text: string): WorkOrder | null {
 }
 
 /**
+ * The acceptance matrix is the published work order.
+ * The first text that parses wins. A later handoff that is not a packet is not a matrix.
+ */
+export function acceptanceMatrixText(candidates: readonly string[]): string | null {
+  for (const text of candidates) {
+    if (text.trim() && parseWorkOrder(text)) return text;
+  }
+  return null;
+}
+
+/**
  * `none` means the done-state is code this repo can land.
  * `open` means the done-state is something this repo cannot obtain.
  * A missing line is null. The runner does not treat that as dev-done.

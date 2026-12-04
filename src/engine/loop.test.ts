@@ -4066,6 +4066,78 @@ describe("loop", () => {
     assert.deepEqual(env.statusRevisions, [ticket().criteriaRevision]);
   });
 
+  it("ships from the published packet when a later handoff replaced the work order", async () => {
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "manual-record",
+      target: "completion-record",
+      authorization: "ship",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: false,
+      writeStatus: false,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { intake: "Todo", complete: "Delivery Complete" },
+      promotionStages: [stage],
+    };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+    const handoff = [
+      "<!-- GROUNDING_HANDOFF",
+      "VERDICT: ALREADY SHIPPED",
+      "COMMENT:",
+      "Trunk already has the fix.",
+      "GROUNDING_HANDOFF -->",
+    ].join("\n");
+    const state = env.deliveryState();
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: state.markers.map((marker) => marker.kind === "work-order"
+        ? { ...marker, body: JSON.stringify({ ground: handoff, receipt: handoff, criteriaRevision: ticket().criteriaRevision }) }
+        : marker),
+    });
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const result = await ship(env.deps, "API-1");
+    assert.equal(result.exitCode, 0);
+    assert.doesNotMatch(result.lines.join("\n"), /acceptance-matrix/);
+    const restored = JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "work-order")?.body ?? "{}") as { ground?: string };
+    assert.match(restored.ground ?? "", /Acceptance criteria/);
+  });
+
+  it("blocks a ship whose record has no acceptance matrix without throwing", async () => {
+    const env = harness("no packet");
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [{
+        id: "manual-record",
+        target: "completion-record",
+        authorization: "ship",
+        promoteCommand: "promote",
+        repos: ["api"],
+        verifyCommand: "verify",
+        parkSuccess: false,
+        writeStatus: false,
+        approval: { source: "list", issues: ["API-1"] },
+      }],
+    };
+    const result = await ship(env.deps, "API-1");
+    assert.equal(result.exitCode, 0);
+    assert.match(result.lines.join("\n"), /BLOCKED acceptance-matrix/);
+    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run.")).length, 1);
+    const again = await ship(env.deps, "API-1");
+    assert.equal(again.exitCode, 0);
+    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run.")).length, 1);
+  });
+
   it("requires a plan call and blocks an unapproved carried ticket", async () => {
     const env = harness(BUILDABLE);
     const stage: PromotionStage = {

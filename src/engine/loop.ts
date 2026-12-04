@@ -59,6 +59,7 @@ import {
   parsePriorRequest,
   parseVerdict,
   verdictForGround,
+  acceptanceMatrixText,
   parseWorkOrder,
   priorRequestBlocksBuild,
   repoNames,
@@ -1000,16 +1001,11 @@ async function runHeldTicket(
         parseOutsideGrant(ground.text) !== "open" &&
         journeyRequiresProof(ground.text);
       if (unverified && commits) {
-        await writeMarker(
-          deps,
-          ticket,
-          "work-order",
-          JSON.stringify({ ground: ground.text, receipt: ground.text, criteriaRevision: ticket.criteriaRevision }),
-        );
+        await writeWorkOrder(deps, ticket, ground.text, ground.text);
         return settleTrunk(deps, ticket, false, commits, "already on trunk", ground.text, ground.text);
       }
       if (parked === deps.pack.status.complete && commits && commits.length > 0) {
-        await writeMarker(deps, ticket, "work-order", JSON.stringify({ ground: ground.text, receipt: ground.text, criteriaRevision: ticket.criteriaRevision }));
+        await writeWorkOrder(deps, ticket, ground.text, ground.text);
         return settleTrunk(
           deps,
           ticket,
@@ -1474,6 +1470,30 @@ async function publishProofReceipt(
     validated: true,
     receipt: proof.receipt.trim(),
   } satisfies JourneyProofReceipt));
+}
+
+async function writeWorkOrder(deps: LoopDeps, ticket: Ticket, text: string, receipt: string): Promise<void> {
+  const state = await readDeliveryState(deps, ticket);
+  let markerGround = "";
+  const marker = state.markers.find((item) => item.kind === "work-order");
+  if (marker) {
+    try {
+      const parsed: unknown = JSON.parse(marker.body);
+      if (parsed && typeof parsed === "object" && "ground" in parsed && typeof parsed.ground === "string") {
+        markerGround = parsed.ground;
+      }
+    } catch {
+      markerGround = "";
+    }
+  }
+  const published = visibleComments(ticket).map((comment) => comment.body).reverse();
+  const kept = acceptanceMatrixText([text, markerGround, ...published]);
+  if (!kept) return;
+  await writeMarker(deps, ticket, "work-order", JSON.stringify({
+    ground: kept,
+    receipt,
+    criteriaRevision: ticket.criteriaRevision,
+  }));
 }
 
 function resumeProofTexts(deps: LoopDeps, ticket: Ticket): { declared: string; receipt: string } {
@@ -4408,7 +4428,9 @@ async function shipOne(
   const deliveryStages = deps.pack.promotionStages.filter((stage) => stage.authorization === "deliver");
   const shipStages = shipStageList(deps);
   const texts = resumeProofTexts(deps, ticket);
-  const order = parseWorkOrder(texts.declared);
+  const published = visibleComments(ticket).map((comment) => comment.body).reverse();
+  const matrix = acceptanceMatrixText([texts.declared, ...published]);
+  const order = matrix ? parseWorkOrder(matrix) : null;
   const rawLanded = state.markers.find((marker) => marker.kind === "landed-commits")?.body;
   let landed: { repo: string; sha: string }[] = [];
   try {
@@ -4416,7 +4438,23 @@ async function shipOne(
   } catch {
     throw new Error("landed commit state is invalid");
   }
-  if ((deliveryStages.length > 0 || shipStages.length > 0) && !order) throw new Error("ship requires the saved acceptance matrix");
+  if ((deliveryStages.length > 0 || shipStages.length > 0) && !order) {
+    const note = "Ship did not run. The saved record has no acceptance matrix.";
+    if (!visibleComments(ticket).some((comment) => comment.body.startsWith(note))) {
+      await deps.tracker.comment(
+        ticket.identifier,
+        `${note}\n\nGround has to publish the Acceptance criteria table before this ticket can ship.`,
+      );
+    }
+    return { exitCode: 0, lines: [`${id} BLOCKED acceptance-matrix`], parked: false, shipped: false };
+  }
+  if (order && matrix && !parseWorkOrder(texts.declared)) {
+    await writeMarker(deps, ticket, "work-order", JSON.stringify({
+      ground: matrix,
+      receipt: texts.receipt || matrix,
+      criteriaRevision: ticket.criteriaRevision,
+    }));
+  }
   if (!authorizationSatisfied(deliveryStages, deps.pack.promotionStages, state.stageReceipts, ticket, landed, order!.criteria)) {
     throw new Error("ship requires every applicable delivery stage to have a current passed receipt");
   }
