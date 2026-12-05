@@ -1337,7 +1337,7 @@ const QUALITY_POLL_MS = 30_000;
 /** Land heal wait. Ship does not use this loop. */
 const HEAL_WAIT_MS = 30_000;
 
-/** A ship lock expires after one hour. The same run may retake it before then. */
+/** Crash bound for a ship lock. A finished call releases it. A finished Actions run is not a holder. */
 const SHIP_LOCK_TTL_MS = 60 * 60 * 1000;
 const MERGE_SETTLE_MS = 2_000;
 const MAX_BRANCH_UPDATES = 2;
@@ -4308,6 +4308,17 @@ async function writeShipRetry(
   await writeMarker(deps, ticket, "ship-retry", JSON.stringify(body));
 }
 
+function shipLockHeld(
+  existing: { runId: string; expiresAtMs: number },
+  now: number,
+  currentRunId: string,
+  deps: LoopDeps,
+): boolean {
+  if (existing.expiresAtMs <= now || existing.runId === currentRunId) return false;
+  const ask = deps.githubRunActive ?? ((id: string | null) => isGithubActionsRunActive(id));
+  return ask(existing.runId) !== false;
+}
+
 async function takeShipLock(
   deps: LoopDeps,
   ticket: Ticket,
@@ -4315,12 +4326,17 @@ async function takeShipLock(
   const runId = shipRunId(deps.pack);
   const now = deps.nowMs ?? Date.now();
   const existing = parseShipLock(await readDeliveryState(deps, ticket));
-  if (existing && existing.expiresAtMs > now && existing.runId !== runId) {
+  if (existing && shipLockHeld(existing, now, runId, deps)) {
     return { ok: false, expiresAt: existing.expiresAt };
   }
   const expiresAt = new Date(now + SHIP_LOCK_TTL_MS).toISOString();
   await writeMarker(deps, ticket, "ship-lock", JSON.stringify({ runId, expiresAt }));
   return { ok: true };
+}
+
+async function releaseShipLock(deps: LoopDeps, ticket: Ticket, runId: string): Promise<void> {
+  const existing = parseShipLock(await readDeliveryState(deps, ticket));
+  if (existing?.runId === runId) await removeMarker(deps, ticket, "ship-lock");
 }
 
 function parkedShipStage(deps: LoopDeps, ticket: Ticket, state: DeliveryState): PromotionStage | undefined {
@@ -4514,10 +4530,14 @@ async function shipOne(
     await writeShipRetry(deps, ticket, continueStageId ?? shipStages[0]!.id, "ship-lock", "waiting", Date.parse(lock.expiresAt));
     return { exitCode: 0, lines: [`${id} waiting ship-lock`], parked: false, shipped: false };
   }
-  const retry = parseShipRetry(await readDeliveryState(deps, ticket));
-  const step = mode === "continue" && retry?.outcome === "needs-step" ? retry.step : undefined;
-  const result = await runPromotionStages(deps, ticket, "ship", landed, order?.criteria ?? [], { continueStageId, step, selection });
-  return finishShipRun(deps, ticket, id, result);
+  try {
+    const retry = parseShipRetry(await readDeliveryState(deps, ticket));
+    const step = mode === "continue" && retry?.outcome === "needs-step" ? retry.step : undefined;
+    const result = await runPromotionStages(deps, ticket, "ship", landed, order?.criteria ?? [], { continueStageId, step, selection });
+    return finishShipRun(deps, ticket, id, result);
+  } finally {
+    await releaseShipLock(deps, ticket, shipRunId(deps.pack));
+  }
 }
 
 async function eachShip(deps: LoopDeps, items: { id: string; action: "ship" | "continue" }[]): Promise<ShipRun> {
