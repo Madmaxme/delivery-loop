@@ -3534,19 +3534,78 @@ describe("loop", () => {
       ...state,
       stageReceipts: state.stageReceipts.map((receipt) => ({ ...receipt, criteriaRevision: "stale" })),
     });
-    let commands = 0;
-    env.deps.runPackCommand = () => {
-      commands += 1;
+    const commands: string[] = [];
+    env.deps.runPackCommand = (command) => {
+      commands.push(command);
       return { status: 0, stdout: "" };
     };
     const blocked = await ship(env.deps, "API-1");
     assert.equal(blocked.exitCode, 0);
     assert.equal(blocked.shipped, false);
     assert.match(blocked.lines.join("\n"), /BLOCKED delivery-receipt/);
-    assert.equal(commands, 0);
+    assert.deepEqual(commands, ["promote", "verify"]);
     const again = await ship(env.deps, "API-1");
     assert.equal(again.exitCode, 0);
-    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run. A delivery stage has no current passed receipt.")).length, 1);
+    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run. Delivery stage delivery-stage did not pass:")).length, 1);
+
+    commands.length = 0;
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      commands.push(`${command}`);
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const recorded = await ship(env.deps, "API-1");
+    assert.equal(recorded.exitCode, 0);
+    assert.match(recorded.lines.join("\n"), /COMPLETE/);
+    assert.equal(env.state(), "Shipped");
+    assert.ok(commands.includes("verify"));
+  });
+
+  it("recovers landed commits from trunk when a finished ticket has no land marker", async () => {
+    const env = harness(BUILDABLE);
+    env.comments.push(BUILDABLE);
+    const deliverStage: PromotionStage = {
+      id: "delivery-stage",
+      target: "dev",
+      authorization: "deliver",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+    };
+    const shipStage: PromotionStage = {
+      id: "publish",
+      target: "artifact-zone",
+      authorization: "ship",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: false,
+      writeStatus: true,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { ...pack.status, complete: "Delivery Complete", shipped: "Shipped" },
+      promotionStages: [deliverStage, shipStage],
+    };
+    env.deps.ticketOnTrunk = () => "landedsha";
+    await env.deps.tracker.setState("API-1", "Delivery Complete", "a".repeat(64));
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const result = await ship(env.deps, "API-1");
+    assert.equal(result.exitCode, 0);
+    assert.match(result.lines.join("\n"), /COMPLETE/);
+    const landed = env.deliveryState().markers.find((marker) => marker.kind === "landed-commits")?.body ?? "";
+    assert.match(landed, /landedsha/);
+    assert.equal(env.state(), "Shipped");
   });
 
   it("uses continueCommand for the active ship stage and writes shipped after every receipt passes", async () => {
@@ -4346,7 +4405,7 @@ describe("loop", () => {
     assert.equal(blocked.exitCode, 0);
     assert.equal(blocked.shipped, false);
     assert.match(blocked.lines.join("\n"), /BLOCKED delivery-receipt/);
-    assert.equal(commands, 0);
+    assert.equal(commands, 2);
     assert.equal(env.state(), "Delivery Complete");
     const current = env.deliveryState();
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
@@ -4360,7 +4419,7 @@ describe("loop", () => {
     const staleRevision = await ship(env.deps, "API-1");
     assert.equal(staleRevision.exitCode, 0);
     assert.match(staleRevision.lines.join("\n"), /BLOCKED delivery-receipt/);
-    assert.equal(commands, 0);
+    assert.equal(commands, 4);
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", saved);
     const order: string[] = [];
     const setState = env.deps.tracker.setState.bind(env.deps.tracker);
