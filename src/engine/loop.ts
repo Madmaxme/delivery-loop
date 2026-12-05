@@ -4455,15 +4455,44 @@ async function shipOne(
       criteriaRevision: ticket.criteriaRevision,
     }));
   }
-  if (!authorizationSatisfied(deliveryStages, deps.pack.promotionStages, state.stageReceipts, ticket, landed, order!.criteria)) {
-    const note = "Ship did not run. A delivery stage has no current passed receipt.";
-    if (!visibleComments(ticket).some((comment) => comment.body.startsWith(note))) {
-      await deps.tracker.comment(
-        ticket.identifier,
-        `${note}\n\nDelivery has to record a current passed receipt before this ticket can ship.`,
-      );
+  let receipts = state.stageReceipts;
+  if (!authorizationSatisfied(deliveryStages, deps.pack.promotionStages, receipts, ticket, landed, order!.criteria)) {
+    if (
+      landed.length === 0 &&
+      (ticket.stateName === deps.pack.status.complete || ticket.stateName === deps.pack.status.shipped)
+    ) {
+      const found = trunkTicketCommits(deps, ticket.identifier, matrix ?? "");
+      if (found && found.length > 0) {
+        landed = found.map((row) => ({ repo: row.repo.name, sha: row.sha }));
+        await writeMarker(deps, ticket, "landed-commits", JSON.stringify(landed));
+      }
     }
-    return { exitCode: 0, lines: [`${id} BLOCKED delivery-receipt`], parked: false, shipped: false };
+    if (landed.length > 0) {
+      const delivered = await runPromotionStages(deps, ticket, "deliver", landed, order!.criteria);
+      receipts = (await readDeliveryState(deps, ticket)).stageReceipts;
+      if (delivered.outcome !== "complete" || !authorizationSatisfied(deliveryStages, deps.pack.promotionStages, receipts, ticket, landed, order!.criteria)) {
+        const reason = delivered.outcome === "complete"
+          ? "A delivery stage has no current passed receipt."
+          : `Delivery stage ${delivered.stage.id} did not pass: ${delivered.reason}`;
+        const note = `Ship did not run. ${reason}`;
+        if (!visibleComments(ticket).some((comment) => comment.body.startsWith(note))) {
+          await deps.tracker.comment(
+            ticket.identifier,
+            `${note}\n\nDelivery has to record a current passed receipt before this ticket can ship.`,
+          );
+        }
+        return { exitCode: 0, lines: [`${id} BLOCKED delivery-receipt`], parked: false, shipped: false };
+      }
+    } else {
+      const note = "Ship did not run. A delivery stage has no current passed receipt.";
+      if (!visibleComments(ticket).some((comment) => comment.body.startsWith(note))) {
+        await deps.tracker.comment(
+          ticket.identifier,
+          `${note}\n\nDelivery has to record a current passed receipt before this ticket can ship.`,
+        );
+      }
+      return { exitCode: 0, lines: [`${id} BLOCKED delivery-receipt`], parked: false, shipped: false };
+    }
   }
   if (shipStages.length === 0) return { exitCode: 0, lines: [`${id} has no ship stages`], parked: false };
   if (order && authorizationSatisfied(shipStages, deps.pack.promotionStages, state.stageReceipts, ticket, landed, order.criteria)) {
