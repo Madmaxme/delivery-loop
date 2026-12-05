@@ -4067,8 +4067,11 @@ describe("loop", () => {
       assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
       let commands = 0;
       let sleeps = 0;
+      let heldBy = "";
       env.deps.sleep = async () => { sleeps += 1; };
       env.deps.runPackCommand = (command, _cwd, stdin) => {
+        const lockBody = env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "";
+        heldBy = lockBody ? (JSON.parse(lockBody) as { runId: string }).runId : "";
         const planned = shipPlan(stdin);
         if (planned) {
           commands += 1;
@@ -4087,7 +4090,7 @@ describe("loop", () => {
           }),
         };
       };
-      return { env, commands: () => commands, sleeps: () => sleeps };
+      return { env, commands: () => commands, sleeps: () => sleeps, heldBy: () => heldBy };
     }
     async function hold(env: ReturnType<typeof harness>, runId: string, expiresAt: string) {
       const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
@@ -4106,9 +4109,8 @@ describe("loop", () => {
       const retaken = await ship(same.env.deps, "API-1");
       assert.equal(retaken.exitCode, 0);
       assert.ok(same.commands() > 0);
-      const sameLock = JSON.parse(same.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string; expiresAt: string };
-      assert.equal(sameLock.runId, "run-a");
-      assert.ok(Date.parse(sameLock.expiresAt) > now + 60_000);
+      assert.equal(same.heldBy(), "run-a");
+      assert.equal(same.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
 
       process.env.DELIVERY_LOOP_RUN_ID = "run-b";
       const other = await ready();
@@ -4118,22 +4120,33 @@ describe("loop", () => {
       assert.match(held.lines.join("\n"), /waiting/);
       assert.equal(other.commands(), 0);
       assert.equal(other.sleeps(), 0);
+      const stillHeld = JSON.parse(other.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string };
+      assert.equal(stillHeld.runId, "run-a");
+
+      const finished = await ready();
+      finished.env.deps.githubRunActive = (runId) => (runId === "47550162133" ? false : null);
+      await hold(finished.env, "47550162133", new Date(now + 60 * 60 * 1000).toISOString());
+      const stole = await ship(finished.env.deps, "API-1");
+      assert.equal(stole.exitCode, 0);
+      assert.ok(finished.commands() > 0);
+      assert.equal(finished.heldBy(), "run-b");
+      assert.equal(finished.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
 
       const expired = await ready();
       await hold(expired.env, "run-a", new Date(now - 1).toISOString());
       const taken = await ship(expired.env.deps, "API-1");
       assert.equal(taken.exitCode, 0);
       assert.ok(expired.commands() > 0);
-      const takenLock = JSON.parse(expired.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string };
-      assert.equal(takenLock.runId, "run-b");
+      assert.equal(expired.heldBy(), "run-b");
+      assert.equal(expired.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
 
       delete process.env.DELIVERY_LOOP_RUN_ID;
       process.env.GITHUB_RUN_ID = "4242";
       const gha = await ready();
       const fromGithub = await ship(gha.env.deps, "API-1");
       assert.equal(fromGithub.exitCode, 0);
-      const ghaLock = JSON.parse(gha.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string };
-      assert.equal(ghaLock.runId, "4242");
+      assert.equal(gha.heldBy(), "4242");
+      assert.equal(gha.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
     } finally {
       if (previousRun === undefined) delete process.env.DELIVERY_LOOP_RUN_ID;
       else process.env.DELIVERY_LOOP_RUN_ID = previousRun;
