@@ -3709,6 +3709,55 @@ describe("loop", () => {
     assert.equal(notSuccessful.parked, true);
     assert.equal(env.state(), "Delivery Complete");
   });
+  it("observes a parked ship stage through continueCommand on the next ship", async () => {
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "approval",
+      target: "approval-gate",
+      authorization: "ship",
+      promoteCommand: "promote",
+      continueCommand: "continue",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: true,
+      writeStatus: true,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { ...pack.status, complete: "Delivery Complete", shipped: "Shipped" },
+      promotionStages: [stage],
+    };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+    const commands: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      commands.push(command);
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command === "promote") {
+        return { status: 0, stdout: `${JSON.stringify({ outcome: "parked", reason: "store release is still open" })}\n` };
+      }
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return {
+        status: 0,
+        stdout: receiptFor({
+          stageId: input.stageId,
+          target: input.target,
+          criteriaRevision: input.criteriaRevision ?? "",
+          deployed: input.landedShas ?? [],
+        }),
+      };
+    };
+    const parked = await ship(env.deps, "API-1");
+    assert.equal(parked.parked, true);
+    assert.equal(env.state(), "Delivery Complete");
+    const observed = await ship(env.deps, "API-1");
+    assert.match(observed.lines.join("\n"), /COMPLETE/);
+    assert.equal(observed.parked, false);
+    assert.equal(env.state(), "Shipped");
+    assert.equal(commands.includes("continue"), true);
+  });
   it("does not promote or continue an unapproved ticket from ship, continue, or sweep", async () => {
     const env = harness(BUILDABLE);
     const stage: PromotionStage = {

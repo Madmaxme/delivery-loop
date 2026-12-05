@@ -4499,6 +4499,8 @@ async function shipOne(
     return { exitCode: 0, lines: [`${id} already shipped`], parked: false };
   }
   let continueStageId: string | undefined;
+  const parkedStage = mode === "ship" ? parkedShipStage(deps, ticket, state) : undefined;
+  if (parkedStage?.continueCommand) continueStageId = parkedStage.id;
   if (mode === "continue") {
     const active = readActivePromotions(state)
       .filter((item) => item.authorization === "ship" && item.criteriaRevision === ticket.criteriaRevision);
