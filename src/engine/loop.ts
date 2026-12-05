@@ -4456,7 +4456,14 @@ async function shipOne(
     }));
   }
   if (!authorizationSatisfied(deliveryStages, deps.pack.promotionStages, state.stageReceipts, ticket, landed, order!.criteria)) {
-    throw new Error("ship requires every applicable delivery stage to have a current passed receipt");
+    const note = "Ship did not run. A delivery stage has no current passed receipt.";
+    if (!visibleComments(ticket).some((comment) => comment.body.startsWith(note))) {
+      await deps.tracker.comment(
+        ticket.identifier,
+        `${note}\n\nDelivery has to record a current passed receipt before this ticket can ship.`,
+      );
+    }
+    return { exitCode: 0, lines: [`${id} BLOCKED delivery-receipt`], parked: false, shipped: false };
   }
   if (shipStages.length === 0) return { exitCode: 0, lines: [`${id} has no ship stages`], parked: false };
   if (order && authorizationSatisfied(shipStages, deps.pack.promotionStages, state.stageReceipts, ticket, landed, order.criteria)) {

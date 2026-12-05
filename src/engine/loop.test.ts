@@ -3539,8 +3539,14 @@ describe("loop", () => {
       commands += 1;
       return { status: 0, stdout: "" };
     };
-    await assert.rejects(() => ship(env.deps, "API-1"), /current passed receipt/);
+    const blocked = await ship(env.deps, "API-1");
+    assert.equal(blocked.exitCode, 0);
+    assert.equal(blocked.shipped, false);
+    assert.match(blocked.lines.join("\n"), /BLOCKED delivery-receipt/);
     assert.equal(commands, 0);
+    const again = await ship(env.deps, "API-1");
+    assert.equal(again.exitCode, 0);
+    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run. A delivery stage has no current passed receipt.")).length, 1);
   });
 
   it("uses continueCommand for the active ship stage and writes shipped after every receipt passes", async () => {
@@ -4336,7 +4342,10 @@ describe("loop", () => {
       commands += 1;
       return { status: 0, stdout: "" };
     };
-    await assert.rejects(() => ship(env.deps, "API-1"), /current passed receipt/);
+    const blocked = await ship(env.deps, "API-1");
+    assert.equal(blocked.exitCode, 0);
+    assert.equal(blocked.shipped, false);
+    assert.match(blocked.lines.join("\n"), /BLOCKED delivery-receipt/);
     assert.equal(commands, 0);
     assert.equal(env.state(), "Delivery Complete");
     const current = env.deliveryState();
@@ -4348,7 +4357,9 @@ describe("loop", () => {
         deployed: [{ repo: "api", sha: "trunk" }],
       })),
     });
-    await assert.rejects(() => ship(env.deps, "API-1"), /current passed receipt/);
+    const staleRevision = await ship(env.deps, "API-1");
+    assert.equal(staleRevision.exitCode, 0);
+    assert.match(staleRevision.lines.join("\n"), /BLOCKED delivery-receipt/);
     assert.equal(commands, 0);
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", saved);
     const order: string[] = [];
