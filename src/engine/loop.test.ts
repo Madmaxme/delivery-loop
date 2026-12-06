@@ -9,6 +9,7 @@ import type { DeliveryState, ForgeAdapter, LinearProgramTracker, Ticket, Tracker
 import type { ContractEdge, ProjectPack, PromotionStage, RepoSpec } from "../schema/pack.ts";
 import type { CompileProgramResult } from "./linear-harness-policy.ts";
 import { proofLinesFor } from "../../scripts/journey-proof.mjs";
+import { handoffText, type HandoffDraft, type JourneyProof } from "./packet.ts";
 import { gitAskpassPath } from "./credentials.ts";
 import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
 import { classifyQualityCause } from "./quality-cause.ts";
@@ -186,11 +187,12 @@ async function seedWorkOrder(
 const MERGED_SHA = "m".repeat(40);
 const OPEN_SHA = "o".repeat(40);
 
-function audit(repos: string, journey = "**Journey evidence:** not-applicable"): string {
-  return BUILDABLE.replace("**Repos:** `api`", `**Repos:** \`${repos}\``).replace(
-    "**Journey evidence:** not-applicable",
-    journey,
-  );
+function audit(repos: string, journey: HandoffDraft["journeyEvidence"] = "not-applicable", proofs: JourneyProof[] = []): string {
+  return handoffText((draft) => {
+    draft.workOrder!.repos = repos.split(/[,\s]+/).map((name) => name.trim()).filter(Boolean);
+    draft.journeyEvidence = journey;
+    draft.journeyProofs = proofs;
+  });
 }
 
 function listedPull(input: {
@@ -234,25 +236,14 @@ function surfaceBoard(env: { deps: LoopDeps }) {
   };
 }
 
-const BUILDABLE = `
-**Verdict:** BUILDABLE
-**Prior request:** none
-**Outside grant:** none
-**Journey evidence:** not-applicable
-<!-- BUILD_PACKET
-**Repos:** \`api\`
-**Allowlist:** \`api/src/pay.ts\`
-**Invariant:** \`charges-are-idempotent\`
-**Decision:** Extend the charge handler.
-**Symbols:** \`api/src/pay.ts#charge\`
-**Validation:** \`npm test\`
-**Stop:** One charge path remains.
-## Acceptance criteria
-| ID | Text | Source |
-| --- | --- | --- |
-| single-charge | Preserve one charge path. | Issue description |
-BUILD_PACKET -->
-`;
+const BUILDABLE = handoffText();
+
+function revise(base: string, patch: (draft: HandoffDraft) => void): string {
+  const draft = JSON.parse(base) as HandoffDraft;
+  patch(draft);
+  if (draft.workOrder) draft.repos = [...draft.workOrder.repos];
+  return JSON.stringify(draft);
+}
 
 function shipPlan(stdin: string, carries = ["API-1"], untracked: string[] = []): { status: 0; stdout: string } | null {
   try {
@@ -305,15 +296,15 @@ function commitCheckout(dir: string): string {
 }
 
 function routeGround(): string {
-  return BUILDABLE.replace(
-    "**Journey evidence:** not-applicable",
-    "**Journey evidence:** recorded\n**Journey proof:** `api/e2e/signup.spec.ts`",
-  );
+  return revise(BUILDABLE, (draft) => {
+    draft.journeyEvidence = "recorded";
+    draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }];
+  });
 }
 
 describe("loop", () => {
   it("runs policy with normalized input but no mutation credentials before the lease and worker", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = {
       ...pack,
       eligibility: { mode: "command", command: "node policy.mjs" },
@@ -362,7 +353,7 @@ describe("loop", () => {
       { outcome: "blocked", reasonCode: "off-lane", reason: "ticket is off lane" },
       { outcome: "already-complete", reasonCode: "done", reason: "ticket is complete" },
     ]) {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
       env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
       env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify(decision) });
       let starts = 0;
@@ -387,7 +378,7 @@ describe("loop", () => {
       { status: 0, stdout: JSON.stringify({ outcome: "eligible", reasonCode: "ok", reason: "ok", extra: true }) },
     ];
     for (const failure of failures) {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
       env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
       env.deps.runPackCommand = () => failure;
       let starts = 0;
@@ -405,7 +396,7 @@ describe("loop", () => {
   });
 
   it("audits intake without calling tracker writes, state, or workers", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
     const tickets = [ticket(), ticket({ id: "2", identifier: "API-2" })];
     let intakeReads = 0;
@@ -462,7 +453,7 @@ describe("loop", () => {
   });
 
   it("treats explicit mode none as eligible without running a command", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = { ...pack, eligibility: { mode: "none" } };
     env.deps.tracker.listIntake = async () => [ticket()];
     let commands = 0;
@@ -492,7 +483,7 @@ describe("loop", () => {
     const root = mkdtempSync(join(tmpdir(), "delivery-loop-"));
     writeFileSync(join(root, "ground.md"), "INSTALL GROUND DOC");
     writeFileSync(join(root, "build.md"), "INSTALL BUILD DOC");
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.cwd = root;
     env.deps.pack = {
       ...pack,
@@ -510,10 +501,10 @@ describe("loop", () => {
     assert.doesNotMatch(prompt, /INSTALL BUILD DOC/);
     assert.match(prompt, /prefix\/slug/);
     assert.match(prompt, /every caller uses that owner/);
-    assert.match(prompt, /Prior request/);
-    assert.match(prompt, /Normalize every acceptance criterion into one table/);
-    assert.match(prompt, /Build and stage verification reuse the same IDs and text/);
-    assert.match(prompt, /Journey evidence/);
+    assert.match(prompt, /priorRequest/);
+    assert.match(prompt, /criteria is the acceptance matrix/);
+    assert.match(prompt, /reuse those ids and that text/);
+    assert.match(prompt, /journeyEvidence/);
     assert.match(prompt, /A criterion is an outcome a person finishes on that journey/);
     assert.match(prompt, /Showing that the reported symptom is gone is not that proof/);
     assert.match(prompt, /Land repos: api/);
@@ -774,7 +765,7 @@ describe("loop", () => {
   });
 
   it("marks comments before the latest handoff as historical and includes the program", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const program: CompileProgramResult = {
       warnings: [],
       states: { "API-1": "Todo", "API-2": "Dev Complete" },
@@ -1007,7 +998,7 @@ describe("loop", () => {
   });
 
   it("lands owned code and holds the ticket when the grant is still outside the repo", async () => {
-    const env = harness(BUILDABLE.replace("**Outside grant:** none", "**Outside grant:** open"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.outsideGrant = "open"; }));
     env.deps.pack = { ...pack, status: { ...pack.status, hold: "Waiting" } };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
@@ -1016,7 +1007,7 @@ describe("loop", () => {
   });
 
   it("stays in intake and names the land repos when the handoff names the checkout", async () => {
-    const env = harness(BUILDABLE.replace("**Repos:** `api`", "**Repos:** `workspace`"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.workOrder!.repos = ["workspace"]; }));
     env.deps.pack = {
       ...pack,
       agent: { url: "https://github.com/acme/workspace", trunk: "main" },
@@ -1031,7 +1022,7 @@ describe("loop", () => {
   });
 
   it("tells ground that the checkout is not a land repo", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = {
       ...pack,
       agent: { url: "https://github.com/acme/workspace", trunk: "main" },
@@ -1047,7 +1038,7 @@ describe("loop", () => {
   });
 
   it("lands when ask names symbols and records the request as kept", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none", "**Prior request:** ask"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = { kind: "ask" }; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.merged(), true);
@@ -1056,10 +1047,10 @@ describe("loop", () => {
 
   it("closes an ask with no symbols as already done", async () => {
     const env = harness(
-      BUILDABLE.replace("**Prior request:** none", "**Prior request:** ask").replace(
-        "**Symbols:** `api/src/pay.ts#charge`",
-        "**Symbols:**",
-      ),
+      revise(BUILDABLE, (draft) => {
+        draft.priorRequest = { kind: "ask" };
+        draft.workOrder!.symbols = [];
+      }),
     );
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
@@ -1069,7 +1060,7 @@ describe("loop", () => {
   });
 
   it("stays in intake when replaced names no ticket", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none", "**Prior request:** replaced"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = { kind: "replaced", identifier: "" }; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "prior-request-replaced");
@@ -1078,14 +1069,14 @@ describe("loop", () => {
   });
 
   it("lands when replaced names a ticket", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none", "**Prior request:** replaced ACME-100"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = { kind: "replaced", identifier: "ACME-100" }; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), "Dev Complete");
   });
 
   it("stays in intake when a buildable handoff omits the prior request line", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none\n", ""));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = null; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "prior-request-missing");
@@ -1094,7 +1085,7 @@ describe("loop", () => {
   });
 
   it("stays in intake when a buildable handoff omits the journey line", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable\n", ""));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = null; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "journey-missing");
@@ -1103,7 +1094,7 @@ describe("loop", () => {
   });
 
   it("builds a blocked journey and stays off complete until the walk is real", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** blocked"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "blocked"; }));
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
@@ -1118,15 +1109,15 @@ describe("loop", () => {
 
   it("marks completion when the recording URL is in the build receipt", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``,
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
     const env = harness(ground);
     let joins = 0;
     env.deps.worker.join = async () => {
       joins += 1;
-      const text = joins === 1 ? ground : `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``;
+      const text = joins === 1 ? ground : url;
       return { status: "finished", branch: "delivery/api-1", head: "abc", text };
     };
     const result = await runTicket(env.deps, ticket());
@@ -1137,10 +1128,10 @@ describe("loop", () => {
 
   it("leaves a recorded journey in intake when the build receipt omits the recording URL", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``,
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
     const env = harness(ground);
     let joins = 0;
     env.deps.worker.join = async () => {
@@ -1157,10 +1148,10 @@ describe("loop", () => {
   });
 
   it("marks completion when a blocked ground's route test is on the merge commit", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** blocked\n**Journey proof:** `api/integration_test/signup_route_test.dart`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "blocked";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "api" && ref === "trunk" && path === "integration_test/signup_route_test.dart";
@@ -1170,10 +1161,10 @@ describe("loop", () => {
   });
 
   it("marks completion when the route test is on the merge commit", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/integration_test/signup_route_test.dart`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "api" && ref === "trunk" && path === "integration_test/signup_route_test.dart";
@@ -1183,10 +1174,10 @@ describe("loop", () => {
   });
 
   it("leaves the ticket in intake when the route test is not on the merge commit", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/integration_test/signup_route_test.dart`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = () => false;
     const result = await runTicket(env.deps, ticket());
@@ -1196,10 +1187,7 @@ describe("loop", () => {
   });
 
   it("tells the build worker to publish the journey URL and omit only the proof prefix", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded",
-    );
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     const prompts: string[] = [];
     env.deps.worker.start = async (input) => {
@@ -1217,14 +1205,14 @@ describe("loop", () => {
     const build = prompts[1] ?? "";
     assert.match(build, /screenshot or a short video of the done state/);
     assert.match(build, /\/artifacts\//);
-    assert.match(build, /Put that raw URL in backticks in BUILD_HANDOFF/);
-    assert.match(build, /omit only the \*\*Journey proof:\*\* prefix/i);
+    assert.match(build, /journeyProofs/);
+    assert.match(build, /kind: recording/);
     assert.match(build, /non-mutating view or test data/);
     assert.doesNotMatch(build, /real booking/);
   });
 
   it("heals missing post-land journey proof once and does not start a second build", async () => {
-    const ground = audit("api", "**Journey evidence:** recorded");
+    const ground = audit("api", "recorded");
     const env = harness(ground);
     const prompts: string[] = [];
     let starts = 0;
@@ -1249,7 +1237,7 @@ describe("loop", () => {
     env.deps.lookupHead = () => "trunk";
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "The saved-days journey is not visible." });
-    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "recorded"));
     const prompts: string[] = [];
     let starts = 0;
     env.deps.worker.start = async (input) => {
@@ -1271,9 +1259,14 @@ describe("loop", () => {
   it("lands when the build receipt already cites a durable recording", async () => {
     const url = "https://us.posthog.com/embedded/Bi48yMpp9pFCZJMmGe_h3-gMDwlBrQ";
     const env = harness(BUILDABLE);
-    const ground = audit("api", "**Journey evidence:** recorded");
+    const ground = audit("api", "recorded");
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = (_command, _cwd, stdin) => ({ status: 0, stdout: proofLinesFor(stdin).join("\n") });
+    env.deps.runPackCommand = (_command, _cwd, stdin) => ({
+      status: 0,
+      stdout: JSON.stringify(
+        [...stdin.matchAll(/`(https?:\/\/[^`\s]+)`/g)].map((match) => ({ kind: "recording", url: match[1] })),
+      ),
+    });
     await seedLandResume(env, false, [{ repo: "api", sha: MERGED_SHA }], ground, `\`${url}\``);
     let starts = 0;
     env.deps.worker.start = async () => {
@@ -1298,7 +1291,7 @@ describe("loop", () => {
   it("rejects an expiring artifact link and heals without a second worker", async () => {
     const url = "https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/screenshot.png?X-Amz-Expires=900";
     const env = harness(BUILDABLE);
-    const ground = audit("api", "**Journey evidence:** recorded");
+    const ground = audit("api", "recorded");
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = (_command, _cwd, stdin) => ({ status: 0, stdout: proofLinesFor(stdin).join("\n") });
     await seedLandResume(env, false, [{ repo: "api", sha: MERGED_SHA }], ground, `\`${url}\``);
@@ -1382,7 +1375,10 @@ describe("loop", () => {
   });
 
   it("stays in intake when a buildable handoff cites a query and kills no alternative", async () => {
-    const env = harness(`${BUILDABLE}\n**Evidence:** queried\n**Killed alternatives:** not-applicable\n`);
+    const env = harness(revise(BUILDABLE, (draft) => {
+      draft.evidence = "queried";
+      draft.killedAlternatives = ["not-applicable"];
+    }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "investigation-unkilled");
@@ -1391,7 +1387,7 @@ describe("loop", () => {
   });
 
   it("stays in intake when a buildable handoff omits the outside grant line", async () => {
-    const env = harness(BUILDABLE.replace("**Outside grant:** none\n", ""));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.outsideGrant = null; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "outside-grant");
@@ -1400,9 +1396,12 @@ describe("loop", () => {
   });
 
   it("holds an already-shipped ticket when the grant is still open", async () => {
-    const env = harness(
-      "**Verdict:** ALREADY SHIPPED\n**Repos:** `api`\n**Outside grant:** open\n",
-    );
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "open";
+    }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
     assert.equal(env.state(), "Shaping");
@@ -1417,7 +1416,7 @@ describe("loop", () => {
   });
 
   it("does not build when the verdict is not BUILDABLE", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
     assert.equal(env.merged(), false);
@@ -1425,7 +1424,10 @@ describe("loop", () => {
   });
 
   it("cancels a wrong diagnosis and starts the agent on the workspace", async () => {
-    const env = harness("**Verdict:** WRONG DIAGNOSIS\n\nThe code already does this.");
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "WRONG DIAGNOSIS";
+      draft.comment = "The code already does this.";
+    }));
     const starts: string[] = [];
     const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
@@ -1444,14 +1446,18 @@ describe("loop", () => {
   });
 
   it("moves a packet-cited needs-rescope to the hold status", async () => {
-    const env = harness("**Verdict:** NEEDS RESCOPE\n\n**Harness packet:** no safe default remains.");
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS RESCOPE";
+      draft.harnessPacket = true;
+      draft.comment = "no safe default remains.";
+    }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
     assert.equal(env.state(), "Shaping");
   });
 
   it("loads each ticket's project into the ground prompt", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.tracker.listIntake = async () => [ticket({ projectName: "Billing" })];
     let saw = "";
     const linearTracker = env.deps.tracker as TrackerAdapter & LinearProgramTracker;
@@ -1489,10 +1495,7 @@ describe("loop", () => {
   });
 
   it("stops one ticket when a connector is missing and continues the sweep", async () => {
-    const text = BUILDABLE.replace(
-      "**Stop:**",
-      "**Connector:** `database`\n**Stop:**",
-    );
+    const text = revise(BUILDABLE, (draft) => { draft.workOrder!.connector = "database"; });
     const env = harness(text);
     const results = await sweep(env.deps);
     assert.equal(results[0]?.outcome, "missing-connector");
@@ -1510,7 +1513,7 @@ describe("loop", () => {
   });
 
   it("steals a pending v2 lease from a finished parent and releases it", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
       ...env.deliveryState(),
@@ -1528,7 +1531,7 @@ describe("loop", () => {
   });
 
   it("keeps a v2 lease whose Actions run is still live", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.githubRunActive = () => true;
     const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
@@ -1566,7 +1569,7 @@ describe("loop", () => {
 
   it("merges api before a client that the work order listed first", async () => {
     const env = harness(
-      BUILDABLE.replace("**Repos:** `api`", "**Repos:** `customer-app, api`"),
+      revise(BUILDABLE, (draft) => { draft.workOrder!.repos = ["customer-app", "api"]; }),
     );
     const api = { name: "api", url: "https://github.com/acme/api", trunk: "development" };
     const client = { name: "customer-app", url: "https://github.com/acme/customer-app", trunk: "main" };
@@ -1590,7 +1593,7 @@ describe("loop", () => {
 
   it("waits until every surface is ready before merging the first", async () => {
     const env = harness(
-      BUILDABLE.replace("**Repos:** `api`", "**Repos:** `api, admin-web`"),
+      revise(BUILDABLE, (draft) => { draft.workOrder!.repos = ["api", "admin-web"]; }),
     );
     const api = { name: "api", url: "https://github.com/acme/api", trunk: "development" };
     const web = { name: "admin-web", url: "https://github.com/acme/admin-web", trunk: "development" };
@@ -1979,15 +1982,12 @@ describe("loop", () => {
   });
 
   it("covers exactly the criteria scoped to each stage", async () => {
-    const ground = BUILDABLE.replace(
-      `| ID | Text | Source |
-| --- | --- | --- |
-| single-charge | Preserve one charge path. | Issue description`,
-      `| ID | Text | Source | Stages | Repos |
-| --- | --- | --- | --- | --- |
-| api-path | Preserve one charge path. | Issue description | shared | api |
-| handset-path | Keep the handset path. | Issue description | handset | mobile`,
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.workOrder!.criteria = [
+        { id: "api-path", text: "Preserve one charge path.", source: "Issue description", stages: ["shared"], repos: ["api"] },
+        { id: "handset-path", text: "Keep the handset path.", source: "Issue description", stages: ["handset"], repos: ["mobile"] },
+      ];
+    });
     const env = harness(ground);
     env.deps.ownerHeal = async () => "**Heal:** wait";
     const mobile = { name: "mobile", url: "https://github.com/acme/mobile", trunk: "main" };
@@ -2022,15 +2022,12 @@ describe("loop", () => {
     assert.equal(env.deliveryState().stageReceipts.find((item) => item.stageId === "handset")?.outcome, "not-applicable");
     assert.equal(env.state(), "Todo");
 
-    const both = BUILDABLE.replace(
-      `| ID | Text | Source |
-| --- | --- | --- |
-| single-charge | Preserve one charge path. | Issue description`,
-      `| ID | Text | Source | Stages |
-| --- | --- | --- | --- |
-| first-path | Preserve one charge path. | Issue description | stage-one |
-| second-path | Keep the second path. | Issue description | stage-two`,
-    );
+    const both = revise(BUILDABLE, (draft) => {
+      draft.workOrder!.criteria = [
+        { id: "first-path", text: "Preserve one charge path.", source: "Issue description", stages: ["stage-one"] },
+        { id: "second-path", text: "Keep the second path.", source: "Issue description", stages: ["stage-two"] },
+      ];
+    });
     const split = harness(both);
     split.deps.ownerHeal = async () => "**Heal:** wait";
     split.deps.pack = {
@@ -2699,16 +2696,16 @@ describe("loop", () => {
 
   it("appends the journey command token and does not require the author to write it", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = () => ({ status: 0, stdout: `**Journey proof:** \`${url}\`` });
+    env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify([{ kind: "recording", url }]) });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), "Dev Complete");
   });
 
   it("rejects journey proof whose repo is not in the pack", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({
       status: 0,
@@ -2728,7 +2725,7 @@ describe("loop", () => {
   });
 
   it("opens one heal and exits non-zero when proof is missing after land", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "[]" });
     let heals = 0;
@@ -2748,11 +2745,7 @@ describe("loop", () => {
   });
 
   it("does not treat a test/e2e path from task text as a missing proof", async () => {
-    const ground = [
-      BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"),
-      "See api/test/e2e/absent.spec.ts in the notes.",
-      "**Journey proof:** `api/test/e2e/absent.spec.ts`",
-    ].join("\n");
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs", journeySpec: "test/e2e" };
     const checked: string[] = [];
@@ -2790,11 +2783,7 @@ describe("loop", () => {
     assert.equal(committed.status, 0, committed.stderr);
     git("branch", "-M", "main");
     const sha = git("rev-parse", "HEAD").stdout.trim();
-    const missing = "**Journey proof:** `api/integration_test/onboarding_network_package_copy_test.dart`";
-    const ground = [
-      BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"),
-      missing,
-    ].join("\n");
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     env.deps.cwd = root;
     env.deps.pack = {
@@ -2803,14 +2792,19 @@ describe("loop", () => {
       journeySpec: "{e2e,integration_test,journey,test/e2e}/**",
     };
     env.deps.forge.squashMerge = async () => sha;
-    env.deps.runPackCommand = () => ({ status: 0, stdout: `${missing}\n` });
+    env.deps.runPackCommand = () => ({
+      status: 0,
+      stdout: JSON.stringify([{ kind: "route-test", repo: "api", path: "test/e2e/onboarding_package_summaries_test.dart" }]),
+    });
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
       return "**Heal:** wait";
     };
     try {
-      const result = await runTicket(env.deps, ticket());
+      const result = await runTicket(env.deps, ticket({
+        body: "The task names integration_test/onboarding_network_package_copy_test.dart, which is not the landed route test.",
+      }));
       assert.equal(result.outcome, "landed");
       assert.equal(heals, 0);
       assert.equal(env.state(), pack.status.complete);
@@ -2821,9 +2815,9 @@ describe("loop", () => {
 
   it("persists the validated proof receipt before the completion status", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = () => ({ status: 0, stdout: `**Journey proof:** \`${url}\`` });
+    env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify([{ kind: "recording", url }]) });
     env.deps.lookupHead = () => "trunk";
     const order: string[] = [];
     const writeState = env.deps.tracker.stateStore.writeDeliveryState.bind(env.deps.tracker.stateStore);
@@ -2850,7 +2844,7 @@ describe("loop", () => {
   });
 
   it("heals when a recorded proof attempt gets no proof from the journey command", async () => {
-    const ground = BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded");
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "no token\n" });
@@ -2899,10 +2893,10 @@ describe("loop", () => {
   });
 
   it("does not accept an api unit spec as journey proof", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/test/pay.spec.ts`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "test/pay.spec.ts" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = () => true;
     const result = await runTicket(env.deps, ticket());
@@ -2913,10 +2907,10 @@ describe("loop", () => {
   });
 
   it("keeps healing a missing proof after earlier attempts", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/test/pay.spec.ts`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "test/pay.spec.ts" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = () => true;
     const marker = {
@@ -2953,13 +2947,15 @@ describe("loop", () => {
     git(["add", "note.txt"]);
     git(["commit", "-m", "Treat a blank optional request field as absent"]);
     const sha = git(["rev-parse", "HEAD"]).stdout.trim();
-    const ground = [
-      "**Verdict:** ALREADY SHIPPED",
-      "**Repos:** `api`",
-      "**Outside grant:** none",
-      "**Journey evidence:** blocked",
-      `The landed commit is \`${sha.slice(0, 7)}\`.`,
-    ].join("\n");
+    const ground = handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "blocked";
+      draft.citedCommits = [sha.slice(0, 7)];
+      draft.comment = `The landed commit is ${sha.slice(0, 7)}.`;
+    });
     const env = harness(ground);
     env.deps.cwd = dir;
     env.deps.lookupHead = () => sha;
@@ -2976,13 +2972,13 @@ describe("loop", () => {
   });
 
   it("heals an already-shipped blocked ticket and does not start a second walk", async () => {
-    const ground = [
-      "**Verdict:** ALREADY SHIPPED",
-      "**Repos:** `api`",
-      "**Outside grant:** none",
-      "**Journey evidence:** blocked",
-      "**Prior request:** none",
-    ].join("\n");
+    const ground = handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "blocked";
+    });
     const env = harness(ground);
     env.deps.ticketOnTrunk = () => "shipped";
     env.deps.lookupHead = () => "shipped";
@@ -3005,13 +3001,13 @@ describe("loop", () => {
   });
 
   it("completes an already-shipped ticket that has no build acceptance matrix", async () => {
-    const env = harness([
-      "**Verdict:** ALREADY SHIPPED",
-      "**Repos:** `api`",
-      "**Outside grant:** none",
-      "**Journey evidence:** not-applicable",
-      "**Prior request:** none",
-    ].join("\n"));
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "not-applicable";
+    }));
     env.deps.ticketOnTrunk = () => "shipped";
     env.deps.lookupHead = () => "shipped";
     const result = await runTicket(env.deps, ticket());
@@ -3044,7 +3040,7 @@ describe("loop", () => {
       return ref === "canary-ref" && path === "e2e/signup.spec.ts";
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
-      if (command !== "verify") return { status: 0, stdout: "**Journey proof:** `api/e2e/signup.spec.ts`" };
+      if (command !== "verify") return { status: 0, stdout: JSON.stringify([{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }]) };
       sequence.push("verify");
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
       return {
@@ -3057,7 +3053,7 @@ describe("loop", () => {
         }),
       };
     };
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), pack.status.complete);
@@ -3066,7 +3062,7 @@ describe("loop", () => {
     const proof = JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "proof-receipt")?.body ?? "{}") as { landed: { repo: string; sha: string }[]; validated: boolean; receipt: string };
     assert.deepEqual(proof.landed, [{ repo: "api", sha: "abc" }]);
     assert.equal(proof.validated, true);
-    assert.match(proof.receipt, /api\/e2e\/signup\.spec\.ts/);
+    assert.match(proof.receipt, /e2e\/signup\.spec\.ts/);
   });
 
   it("counts a route test on another repo trunk when that repo is not in the landed rows", async () => {
@@ -3083,17 +3079,17 @@ describe("loop", () => {
     };
     env.deps.runPackCommand = () => ({
       status: 0,
-      stdout: "**Journey proof:** `customer-web/test/e2e/storefront-calendar.spec.ts`\n",
+      stdout: JSON.stringify([{ kind: "route-test", repo: "customer-web", path: "test/e2e/storefront-calendar.spec.ts" }]),
     });
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "customer-web" && ref === "development" && path === "test/e2e/storefront-calendar.spec.ts";
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), pack.status.complete);
   });
 
-  it("accepts a bare journey path on the repo named in that line when the command prints nothing", async () => {
+  it("does not treat a bare path in prose as journey proof", async () => {
     const env = harness(BUILDABLE);
     env.deps.lookupHead = () => "development";
     env.deps.pack = {
@@ -3108,14 +3104,11 @@ describe("loop", () => {
     env.deps.runPackCommand = () => ({ status: 0, stdout: "" });
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "customer-web" && ref === "development" && path === "test/e2e/storefront-calendar.spec.ts";
-    const ground = audit(
-      "api",
-      "**Journey evidence:** recorded\nProof is a route test on the landed customer-web commit at `test/e2e/storefront-calendar.spec.ts`.",
-    );
+    const ground = audit("api", "recorded");
     await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], ground);
     const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "landed");
-    assert.equal(env.state(), pack.status.complete);
+    assert.equal(result.outcome, "land-blocked");
+    assert.notEqual(env.state(), pack.status.complete);
   });
 
   it("reuses recorded proof that already matches the completion target", async () => {
@@ -3128,7 +3121,7 @@ describe("loop", () => {
       return { status: 1, stdout: "" };
     };
     env.deps.journeyFileAt = ({ ref, path }) => ref === "main" && path === "e2e/signup.spec.ts";
-    const ground = audit("api", "**Journey evidence:** recorded\n**Journey proof:** `api/e2e/signup.spec.ts`");
+    const ground = audit("api", "recorded", [{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }]);
     await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], ground);
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
@@ -3139,7 +3132,7 @@ describe("loop", () => {
   it("reuses a validated proof receipt for its exact landed SHA and criteria", async () => {
     const url = "https://example.test/artifacts/signup.png";
     const env = harness(BUILDABLE);
-    const ground = audit("api", `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``);
+    const ground = audit("api", "recorded", [{ kind: "recording", url }]);
     await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], ground);
     const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
     const receipt = ground;
@@ -3225,7 +3218,7 @@ describe("loop", () => {
         heals += 1;
         return "**Heal:** wait";
       };
-      await seedLandResume(env, false, [{ repo: "api", sha }], audit("api", "**Journey evidence:** recorded"));
+      await seedLandResume(env, false, [{ repo: "api", sha }], audit("api", "recorded"));
       const result = await runTicket(env.deps, ticket());
       assert.equal(result.outcome, "landed");
       assert.equal(env.state(), pack.status.complete);
@@ -3247,7 +3240,7 @@ describe("loop", () => {
       journeySpec: "{e2e,integration_test,journey}/**",
     };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "no token\n" });
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
     assert.equal(needsNextPage([result]), true);
@@ -3264,7 +3257,7 @@ describe("loop", () => {
     env.deps.lookupHead = () => "abc";
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "" });
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
       ...state,
@@ -3297,13 +3290,13 @@ describe("loop", () => {
     env.deps.lookupHead = () => "trunk";
     env.deps.journeyFileAt = ({ path }) => path === "e2e/signup.spec.ts";
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = () => ({ status: 0, stdout: "**Journey proof:** `api/e2e/signup.spec.ts`" });
-    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "**Journey evidence:** recorded"));
+    env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify([{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }]) });
+    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "recorded"));
     const first = await runTicket(env.deps, ticket());
     assert.equal(first.outcome, "landed");
     assert.equal(env.state(), pack.status.complete);
     const proof = env.deliveryState().markers.find((marker) => marker.kind === "proof-receipt")?.body ?? "";
-    assert.match(proof, /api\/e2e\/signup\.spec\.ts/);
+    assert.match(proof, /e2e\/signup\.spec\.ts/);
     env.deps.runPackCommand = () => ({ status: 1, stdout: "" });
     const again = await runTicket(env.deps, ticket({ stateName: pack.status.complete }));
     assert.equal(again.outcome, "landed");
@@ -3474,7 +3467,7 @@ describe("loop", () => {
   });
 
   it("leaves a named repo that still has its own commits on the ground path", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     surfaceBoard(env);
     env.deps.forge.compare = async () => "ahead";
     env.deps.forge.listPullRequests = async (input) =>
@@ -4193,7 +4186,7 @@ describe("loop", () => {
     assert.deepEqual(env.statusRevisions, [ticket().criteriaRevision]);
   });
 
-  it("ships from the published packet when a later handoff replaced the work order", async () => {
+  it("ships from the stored work order when a later comment is not a work order", async () => {
     const env = harness(BUILDABLE);
     const stage: PromotionStage = {
       id: "manual-record",
@@ -4212,20 +4205,7 @@ describe("loop", () => {
       promotionStages: [stage],
     };
     assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
-    const handoff = [
-      "<!-- GROUNDING_HANDOFF",
-      "VERDICT: ALREADY SHIPPED",
-      "COMMENT:",
-      "Trunk already has the fix.",
-      "GROUNDING_HANDOFF -->",
-    ].join("\n");
-    const state = env.deliveryState();
-    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-      ...state,
-      markers: state.markers.map((marker) => marker.kind === "work-order"
-        ? { ...marker, body: JSON.stringify({ ground: handoff, receipt: handoff, criteriaRevision: ticket().criteriaRevision }) }
-        : marker),
-    });
+    await env.deps.tracker.comment("API-1", "Trunk already has the fix.");
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       const planned = shipPlan(stdin);
       if (planned) return planned;
@@ -4237,7 +4217,7 @@ describe("loop", () => {
     assert.equal(result.exitCode, 0);
     assert.doesNotMatch(result.lines.join("\n"), /acceptance-matrix/);
     const restored = JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "work-order")?.body ?? "{}") as { ground?: string };
-    assert.match(restored.ground ?? "", /Acceptance criteria/);
+    assert.match(restored.ground ?? "", /single-charge/);
   });
 
   it("blocks a ship whose record has no acceptance matrix without throwing", async () => {

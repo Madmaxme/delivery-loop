@@ -426,20 +426,11 @@ function universalConduct(): string {
 
 const GENERIC_GROUND = [
   "Check the ticket against the code. Do not edit files. Do not call the tracker.",
-  "Reply with one handoff:",
-  "<!-- GROUNDING_HANDOFF",
-  "VERDICT: BUILDABLE | NEEDS DIAGNOSIS | NEEDS RESCOPE | WRONG DIAGNOSIS | ALREADY SHIPPED | DUPLICATE",
-  "DUPLICATE when **RING join:** names another open ticket for this same incident. Title wording is not the key.",
-  "COMMENT:",
-  "BUILD_PACKET:",
-  "**Repos:** `name`",
-  "**Invariant:** `heading-or-prefix/slug`",
-  "**Decision:** one sentence that cites the invariant id.",
-  "**Symbols:** `path#symbol`",
-  "## Allowlist",
-  "## Validation",
-  "## Stop",
-  "GROUNDING_HANDOFF -->",
+  "Reason in prose. End with one JSON object, the handoff. The prose is not a field.",
+  "The object has verdict, comment, ringJoin, priorRequest, outsideGrant, evidence, killedAlternatives, journeyEvidence, journeyProofs, citedCommits, harnessPacket, designSource, repos, and workOrder.",
+  "verdict is BUILDABLE, NEEDS DIAGNOSIS, NEEDS RESCOPE, WRONG DIAGNOSIS, ALREADY SHIPPED, or DUPLICATE.",
+  "ringJoin is none or another open ticket id for this same incident. Title wording is not the key.",
+  "workOrder has repos, allowlist, invariant, decision, symbols, validation, criteria, and stop. criteria is a list of { id, text, source }.",
 ].join("\n");
 
 function criteriaMatrix(criteria: readonly AcceptanceCriterion[]): string {
@@ -475,29 +466,28 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     formatGroundingCommentSample(visibleComments(ticket)),
     "",
     "This send is for this issue only. Do not edit files. Do not call the tracker.",
-    "Follow the documents above. A verdict is a VERDICT: or **Verdict:** line.",
-    "When the verdict is BUILDABLE, put the work order under BUILD_PACKET: inside the handoff.",
-    "The invariant id is a heading in the invariants file, or `prefix/slug` from a heading file the install lists.",
-    "One **Decision:** sentence that cites that id. **Symbols:** `repo/path#symbol`. **Repos:** in backticks, and only names from the land-repo list.",
-    "Normalize every acceptance criterion into one table with stable unique IDs, exact criterion text, and its source. Preserve every distinct requirement from the ticket and linked evidence.",
-    "The work order's Acceptance criteria table is authoritative. Build and stage verification reuse the same IDs and text.",
-    "Optional columns are Stages and Repos. An empty cell applies the criterion to every stage, or to every repo that stage landed. A stage receipt covers exactly the criteria that apply to it. Evidence from another stage is not reused.",
-    "Every BUILDABLE handoff includes **Prior request:** none | kept | replaced <id> | ask.",
+    "Follow the documents above. Reason in prose, then end with one JSON handoff. The prose is not a field. One fence is accepted. A second object is not.",
+    "When verdict is BUILDABLE, workOrder is the work order. The invariant is a heading in the invariants file, or prefix/slug from a heading file the install lists.",
+    "decision is one sentence that cites that id. symbols are repo/path#symbol. repos are names from the land-repo list.",
+    "criteria is the acceptance matrix: stable unique ids, exact text, and source. Preserve every distinct requirement from the ticket and linked evidence.",
+    "Build and stage verification reuse those ids and that text.",
+    "A criterion may name stages and repos. An omitted list applies it to every stage, or to every repo that stage landed. A stage receipt covers exactly the criteria that apply to it. Evidence from another stage is not reused.",
+    "Every BUILDABLE handoff sets priorRequest to { kind: none }, { kind: kept }, { kind: replaced, identifier }, or { kind: ask }.",
     "none means no written rule asked for the current behavior. kept means one did and this ticket keeps it. replaced names the ticket this one undoes. ask means a rule asked for the current behavior and this ticket does not undo it. The runner records ask as kept.",
-    "A missing line, or replaced without a ticket id, stays in intake. ask does not. With no symbols, ask closes the ticket as already done. With symbols, the same land path continues. The verdict stays BUILDABLE.",
+    "A missing priorRequest, or replaced without a ticket id, stays in intake. ask does not. With no symbols, ask closes the ticket as already done. With symbols, the same land path continues. The verdict stays BUILDABLE.",
     "Look only at the install's invariant and decision documents and at commit subjects that already name a ticket. No sentence means none.",
-    "Every BUILDABLE handoff includes **Outside grant:** none | open.",
+    "Every BUILDABLE handoff sets outsideGrant to none or open.",
     "none means the done-state is code this repository can land.",
     "open means that anything blocked by the external grant remains incomplete. The runner will not mark the ticket complete; build the code this repository owns.",
-    "A missing line stays in intake. Reading a vendor's documentation is not the grant.",
-    "Every BUILDABLE handoff that read a live system includes **Evidence:** queried and **Killed alternatives:** with a probe: for each explanation that probe killed, including one where this repository's code is innocent.",
+    "A missing outsideGrant stays in intake. Reading a vendor's documentation is not the grant.",
+    "Every BUILDABLE handoff that read a live system sets evidence to queried and killedAlternatives to one string per explanation, each containing probe:.",
     "A cited query is the start of the investigation. While two records disagree, the verdict stays NEEDS DIAGNOSIS. A code change waits until a probe shows the outside system did what we asked and this repository's code did something else.",
-    "**Evidence:** not-applicable means nothing is already wrong. not-applicable is unfinished when a live system was read. A cited query without a killed alternative stays in intake.",
-    "Every BUILDABLE handoff includes **Journey evidence:** recorded | not-applicable | blocked.",
+    "evidence not-applicable means nothing is already wrong. not-applicable is unfinished when a live system was read. A cited query without a killed alternative stays in intake.",
+    "Every BUILDABLE handoff sets journeyEvidence to recorded, not-applicable, or blocked.",
     "A criterion is an outcome a person finishes on that journey. The proof performs that outcome. Showing that the reported symptom is gone is not that proof.",
     "not-applicable means the done-state is not a journey a person walks.",
-    `recorded means the done-state includes journey proof. Web proof is an https recording or screenshot URL (png, jpg, jpeg, webp, gif, mp4, webm, mov, or an /artifacts/ URL) in the build receipt. The build handoff includes that raw URL in backticks and omits the **Journey proof:** prefix; the configured journey command prints the prefix. Mobile proof is **Journey proof:** a route test on the exact landed commit, \`repo/path_test.dart\` or \`repo/path.test.ts\`, whose path matches \`${deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC}\`. A sentence that names no token is not proof. A PostHog replay or embedded link on posthog.com counts. A presigned link that expires does not. A spec outside that pattern stays in intake. If the route test is not on the landed commit, the engine checks configured delivery-stage refs (or the repo trunk when refs are not configured); promotion receipts remain bound to the exact landed SHAs and criteria revision.`,
-    "blocked means this run did not produce the proof. The build still verifies it, and the ticket stays off complete until the proof is real. A missing line stays in intake. not-applicable is the only line that skips the walk.",
+    `recorded means journeyProofs names the proof. A web proof is { kind: recording, url } for an https recording or screenshot (png, jpg, jpeg, webp, gif, mp4, webm, mov, or an /artifacts/ URL). A mobile proof is { kind: route-test, repo, path } on the exact landed commit whose path matches \`${deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC}\`. A sentence is not proof. A PostHog replay or embedded link on posthog.com counts. A presigned link that expires does not. A spec outside that pattern stays in intake. If the route test is not on the landed commit, the engine checks configured delivery-stage refs (or the repo trunk when refs are not configured); promotion receipts remain bound to the exact landed SHAs and criteria revision.`,
+    "blocked means this run did not produce the proof. The build still verifies it, and the ticket stays off complete until the proof is real. A missing journeyEvidence stays in intake. not-applicable is the only value that skips the walk.",
     `Enabled connectors: ${deps.pack.connectors.join(", ") || "(none)"}`,
     landRepoLine(deps.pack),
     designPromptLines(ticket, deps),
@@ -508,8 +498,8 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
   const frames = ticketFigmaUrls(ticket);
   const repos = deps.pack.design?.repos ?? [];
   const lines = [
-    "When a Figma frame is listed below, the work order includes **Design source:** naming that URL. The runner stops when the line is missing.",
-    "When no Figma frame is listed and a land repo is a UI repo, Validation includes that repo's UI check command. The runner reads the check on the pull request head and stops when it is missing or red.",
+    "When a Figma frame is listed below, designSource is that URL. The runner stops when the field is missing.",
+    "When no Figma frame is listed and a land repo is a UI repo, workOrder.validation includes that repo's UI check command. The runner reads the check on the pull request head and stops when it is missing or red.",
   ];
   if (repos.length > 0) {
     lines.push(repos.map((repo) => `${repo.name}: \`${repo.check}\` (check \`${repo.checkName}\`)`).join("\n"));
@@ -521,11 +511,11 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
 
 function journeyWalkText(spec: string): string {
   return [
-    "When the handoff says **Journey evidence:** recorded or blocked, this build walk is the verification.",
+    "When journeyEvidence is recorded or blocked, this build walk is the verification.",
     "A criterion is an outcome a person finishes on that journey. The proof performs that outcome. Showing that the reported symptom is gone is not that proof.",
     "Use the computer on this agent. Open the running build that contains this change.",
     "A web journey publishes one durable https URL: a screenshot or a short video of the done state ending in png, jpg, jpeg, webp, gif, mp4, webm, or mov, a URL whose path contains /artifacts/, or a PostHog replay or embedded link on posthog.com.",
-    "Put that raw URL in backticks in BUILD_HANDOFF and omit only the **Journey proof:** prefix; the journey command prints that prefix.",
+    "Put that URL on journeyProofs as { kind: recording, url }. The journey command prints a JSON list of those proofs.",
     "A presigned link that expires is not proof. A sentence that names no URL is not proof.",
     `A mobile token is the route test on the exact landed commit whose path matches \`${spec}\`.`,
     "Use a non-mutating view or test data.",
@@ -743,7 +733,7 @@ function trunkTicketCommits(
   identifier: string,
   text: string,
 ): { repo: RepoSpec; sha: string }[] | null {
-  const named = [...text.matchAll(/\*\*Repos:\*\*\s*(.+)/gi)].flatMap((match) => repoNames(match[1]));
+  const named = repoNames(text);
   if (named.length === 0) return [];
   const cwd = deps.cwd ?? process.cwd();
   const rows: { repo: RepoSpec; sha: string }[] = [];
@@ -2337,7 +2327,7 @@ function journeyTokenMissing(deps: LoopDeps, identifier: string, printed: Journe
     return `Journey command \`${command}\` exited ${printed.status ?? "null"} for ${identifier}. ${expected} The ticket stays in intake.`;
   }
   if (command) {
-    return `Journey command \`${command}\` printed no **Journey proof:** token for ${identifier}. ${expected} The ticket stays in intake.`;
+    return `Journey command \`${command}\` printed no JSON proof for ${identifier}. ${expected} The ticket stays in intake.`;
   }
   return `No journey command is set for ${identifier}. ${expected} The ticket stays in intake.`;
 }
