@@ -33,6 +33,7 @@ describe("installer", () => {
     const methodSkill = join(canonical, "delivery-loop/SKILL.md");
     const conductSkill = join(canonical, "delivery-loop-conduct/SKILL.md");
     assert.match(readFileSync(conductSkill, "utf8"), /One code path/);
+    assert.match(readFileSync(conductSkill, "utf8"), /A source comment is not a second spec/);
     assert.match(readFileSync(methodSkill, "utf8"), /schemaVersion: 2/);
     for (const client of [".cursor", ".claude"]) {
       for (const skill of ["delivery-loop", "delivery-loop-conduct"]) {
