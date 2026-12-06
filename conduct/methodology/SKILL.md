@@ -53,7 +53,7 @@ When `**Journey evidence:** recorded` or `blocked` lacks proof after landing, th
 
 ## Install and client overlays
 
-`delivery-loop init` writes a complete v2 pack and installs the canonical `delivery-loop` and `delivery-loop-conduct` skills under `.agents/skills`. Cursor and Claude skill entries are symlinks to those canonical directories. `delivery-loop update` refreshes generated skills, the Cursor rule, and runner workflow; it never edits `delivery-loop.yaml` or the invariants file. An unowned path collision is an error, not permission to overwrite client files.
+`delivery-loop init` writes a complete v2 pack and installs the canonical `delivery-loop` and `delivery-loop-conduct` skills under `.agents/skills`. Cursor and Claude skill entries are symlinks to those canonical directories. The Cursor rule body is the practice section of `conduct/conduct/SKILL.md`. `delivery-loop update` refreshes generated skills, that rule, and the runner workflow; it never edits `delivery-loop.yaml` or the invariants file. An unowned path collision is an error, not permission to overwrite client files.
 
 Client overlays provide project eligibility, ticket authority, acceptance meaning, tracker settings, deployment and environment procedure, and any product-specific restrictions. They may add policy, but do not replace this skill, weaken the explicit audit/authorization gates, or create another orchestration implementation.
 
