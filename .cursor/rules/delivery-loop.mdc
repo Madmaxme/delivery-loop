@@ -15,6 +15,7 @@ alwaysApply: true
 - A value that crosses a boundary has one typed path. A second hand-written type for that value is unfinished. The install names the boundary and the check.
 - Evidence before a code change. A live incident is a disagreement between what should have happened and what the system that owns the outcome shows. Name the explanations that could produce it, including one where this repository's code is innocent. A code change waits until a probe shows the outside system did what we asked and this repository's code did something else.
 - The install's quality check must be green before merge.
+- A failing test is fixed in the owner of the behavior. Do not edit a test so it expects the wrong behavior. Change a test only when the work order names that test, or an invariant already says the test states the wrong rule.
 
 The install owns the concrete proof: the generator, the boundary, and the file that is the source of truth. It names when a module should split and makes a shared primitive safe for every caller before the feature uses it. Those names live in the install's invariants and prompt files.
 
