@@ -123,6 +123,13 @@ function stringList(value: unknown): string[] | null {
   return names;
 }
 
+/** One JSON object, or one fenced JSON object. Prose around more than one fence is not a record. */
+export function readJsonRecord(text: string): Record<string, unknown> | null {
+  const value = jsonValue(text);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
 function jsonValue(text: string): unknown {
   const trimmed = text.trim();
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {

@@ -1,4 +1,5 @@
 import { engineHealBumpInstruction } from "./engine-heal.ts";
+import { readJsonRecord } from "./packet.js";
 import type { QualityCause } from "./quality-cause.js";
 
 /**
@@ -41,10 +42,11 @@ export function shipNoSignature(tail: string): string {
 /** What the heal decided. The runner does not keep its own list of failures. */
 export type HealVerdict = "edit" | "wait" | "login";
 
-export function healVerdict(text: string): HealVerdict {
-  const named = text.match(/\*\*Heal:\*\*\s*(edit|wait|login)\b/i)?.[1]?.toLowerCase();
-  if (named === "wait" || named === "login" || named === "edit") return named;
-  return "edit";
+/** `edit`, `wait`, or `login` from `{ "heal": ... }`. Any other text is not a decision. */
+export function healVerdict(text: string): HealVerdict | null {
+  const heal = readJsonRecord(text)?.heal;
+  if (heal === "wait" || heal === "login" || heal === "edit") return heal;
+  return null;
 }
 
 /**
@@ -157,7 +159,7 @@ export function ownerHealPrompt(input: {
       : "Push the runner package with the commit-actor token. Do not use GITHUB_TOKEN. An installation token must not merge that package.",
   ].join(" ");
   const decide = [
-    "Answer with one line: **Heal:** edit, **Heal:** wait, or **Heal:** login.",
+    "End with one JSON object { \"heal\": \"edit\" | \"wait\" | \"login\" }. One fence is accepted. Any other text is not a decision.",
     "edit changes the owner above. Land that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main.",
     "wait means the step is not broken. Do not edit. The step runs again.",
     "login means the login was rejected. Do not edit. The login is replaced and the step runs again.",

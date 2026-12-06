@@ -71,9 +71,10 @@ describe("stall", () => {
     assert.equal(shipNoSignature(""), "");
     assert.equal(shipNoSignature("ok"), "ok");
     assert.equal(shipNoSignature("error token abcdefghijklmnopqrstuvwxyz123456"), "error token");
-    assert.equal(healVerdict("**Heal:** wait"), "wait");
-    assert.equal(healVerdict("**Heal:** login"), "login");
-    assert.equal(healVerdict("**Heal:** edit"), "edit");
-    assert.equal(healVerdict("**Verdict:** BUILDABLE"), "edit");
+    assert.equal(healVerdict("{\"heal\":\"wait\"}"), "wait");
+    assert.equal(healVerdict("{\"heal\":\"login\"}"), "login");
+    assert.equal(healVerdict("{\"heal\":\"edit\"}"), "edit");
+    assert.equal(healVerdict("**Verdict:** BUILDABLE"), null);
+    assert.equal(healVerdict("```json\n{\"heal\":\"wait\"}\n```"), "wait");
   });
 });
