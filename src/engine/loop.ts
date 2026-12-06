@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_JOURNEY_SPEC, matchesJourneySpec, proofLinesFor } from "../../scripts/journey-proof.mjs";
+import { DEFAULT_JOURNEY_SPEC, matchesJourneySpec } from "../../scripts/journey-proof.mjs";
 import { interpretMintOutput, runMintCommand } from "../adapters/github-mint.ts";
 import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
@@ -570,7 +570,7 @@ function causeInstruction(cause: QualityCause): string {
   if (cause === "contract") {
     return "The log is generated-client drift. The next edit is the regen in the repo the log names.";
   }
-  return "This failure reproduces on this SHA and is green on trunk. State a new **Hypothesis:** line. A repeat of the previous hypothesis is not a fix.";
+  return "This failure reproduces on this SHA and is green on trunk. End with { \"hypothesis\": \"one sentence\" }. A repeat of the previous hypothesis is not a fix.";
 }
 
 function fixPrompt(
@@ -595,7 +595,7 @@ function fixPrompt(
     causeInstruction(cause),
     previousHypothesis
       ? `The previous hypothesis was: ${previousHypothesis}. A repeat of that hypothesis is not pushed.`
-      : "State a **Hypothesis:** line that names the layer this edit changes.",
+      : "End with { \"hypothesis\": \"one sentence\" } naming the layer this edit changes.",
     `The check said: ${detail}`,
     orderText,
     `Checkout \`${pr.branch}\` in \`${pr.repo.name}\`. Fix the failure. Commit and push that same branch.`,
@@ -2686,38 +2686,6 @@ async function judgeStructuredJourney(
   return { ok: true };
 }
 
-/** One pack repo named on the line. Two names stay unresolved. */
-function soleRepoOnLine(line: string, repos: ReadonlySet<string>): string | null {
-  const found: string[] = [];
-  for (const name of repos) {
-    if (new RegExp(`(?:^|[^A-Za-z0-9_-])${name}(?=$|[^A-Za-z0-9_-])`).test(line)) found.push(name);
-  }
-  return found.length === 1 ? found[0] : null;
-}
-
-/**
- * A journey path whose first segment is not a pack repo is that repo when the
- * same line names exactly one. The journey command drops `test/e2e/...` on a
- * customer-web line. This keeps the route test.
- */
-function qualifyBareJourneyProof(text: string, deps: LoopDeps): string {
-  const repos = new Set(deps.pack.repos.map((repo) => repo.name));
-  const spec = deps.pack.journeySpec;
-  const extra: string[] = [];
-  for (const line of proofLinesFor(text, spec)) {
-    const token = line.match(/`([^`]+)`/)?.[1]?.trim() ?? "";
-    const slash = token.indexOf("/");
-    if (slash <= 0 || repos.has(token.slice(0, slash))) continue;
-    const at = text.indexOf(`\`${token}\``);
-    const start = at < 0 ? 0 : text.lastIndexOf("\n", at) + 1;
-    const end = at < 0 ? -1 : text.indexOf("\n", at);
-    const owner = soleRepoOnLine(text.slice(start, end === -1 ? text.length : end), repos);
-    if (!owner || !matchesJourneySpec(token, spec)) continue;
-    extra.push(`**Journey proof:** \`${owner}/${token}\``);
-  }
-  return extra.length > 0 ? `${text}\n${extra.join("\n")}` : text;
-}
-
 const CITED_ROUTE_FILE = /(?:_test\.dart|\.test\.tsx?|\.spec\.tsx?|\.test\.js|\.spec\.js)$/;
 
 /**
@@ -2764,10 +2732,24 @@ async function proofFromLandedCommit(
     for (const path of citedRouteTestsOnCommit(dir, row.sha, ticket.identifier, deps.pack.journeySpec)) {
       const found = await journeyFileState(deps, row.repo.name, row.sha, path);
       if (found.state !== "present") continue;
-      return `**Journey proof:** \`${row.repo.name}/${path}\``;
+      return JSON.stringify([{ kind: "route-test", repo: row.repo.name, path }]);
     }
   }
   return null;
+}
+
+async function citedRouteSatisfies(
+  deps: LoopDeps,
+  rows: { repo: RepoSpec; sha: string; url?: string }[],
+  declared: string,
+  cited: string,
+): Promise<boolean> {
+  const recorded = `${declared}\n${cited}`;
+  const files = await journeyFileLookup(deps, recorded, rows);
+  return (
+    proofSatisfies(deps, recorded, cited, files.onMerge) ||
+    proofSatisfies(deps, recorded, cited, files.onTargets)
+  );
 }
 
 async function applyRecordedProof(
@@ -2807,19 +2789,8 @@ async function applyRecordedProof(
     return { ok: true, recorded: true, proofReceipt: printed.stdout.trim() };
   }
   if (!printed.ok) {
-    const qualified = qualifyBareJourneyProof(evidence, deps);
-    if (qualified !== evidence) {
-      const qualifiedFiles = await journeyFileLookup(deps, `${qualified}\n${existing ?? ""}`, rows);
-      if (
-        proofSatisfies(deps, qualified, receipt, qualifiedFiles.onMerge) ||
-        proofSatisfies(deps, qualified, receipt, qualifiedFiles.onTargets)
-      ) {
-        noteEngine(deps, "proof ok");
-        return { ok: true, recorded: true, proofReceipt: qualified };
-      }
-    }
     const cited = await proofFromLandedCommit(deps, ticket, rows);
-    if (cited) {
+    if (cited && await citedRouteSatisfies(deps, rows, declared, cited)) {
       noteEngine(deps, "proof ok");
       return { ok: true, recorded: true, proofReceipt: cited };
     }
@@ -2841,16 +2812,9 @@ async function applyRecordedProof(
   const note = proven ? "" : journeyMissComment(deps, ticket.identifier, provenText, proofReceipt, files.unavailable);
   if (!proven) {
     const cited = await proofFromLandedCommit(deps, ticket, rows);
-    if (cited) {
-      const recorded = `**Journey evidence:** recorded\n${cited}`;
-      const citedFiles = await journeyFileLookup(deps, recorded, rows);
-      const citedProven =
-        proofSatisfies(deps, recorded, recorded, citedFiles.onMerge) ||
-        proofSatisfies(deps, recorded, recorded, citedFiles.onTargets);
-      if (citedProven && citedFiles.unavailable.length === 0) {
-        noteEngine(deps, "proof ok");
-        return { ok: true, recorded: true, proofReceipt: cited };
-      }
+    if (cited && await citedRouteSatisfies(deps, rows, declared, cited)) {
+      noteEngine(deps, "proof ok");
+      return { ok: true, recorded: true, proofReceipt: cited };
     }
     await healMissingJourney(deps, ticket, note);
     await deps.tracker.comment(ticket.identifier, note);
@@ -3374,7 +3338,7 @@ async function applyOwnerHeal(
   ticket: Ticket,
   key: string,
   reason: string,
-): Promise<HealVerdict> {
+): Promise<HealVerdict | "unparsed"> {
   if (healAlready(deps, ticket, key)) return "wait";
   const type = failureTypeForHealKey(key);
   const home = agentHome(deps.pack);
@@ -3395,6 +3359,11 @@ async function applyOwnerHeal(
     text = (await finishWorker(deps.worker, started.runId)).text;
   }
   const verdict = healVerdict(text);
+  if (!verdict) {
+    if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
+    deps.pageControl.stop = true;
+    return "unparsed";
+  }
   const recorded = await readDeliveryState(deps, ticket);
   await writeDeliveryState(deps, ticket, {
     ...recorded,
@@ -3432,11 +3401,13 @@ async function explainQuality(
     const key = `heal:${quality.state}:${signature}`;
     const reason = `Quality returned no on ${pr.url}. ${quality.detail}`;
     const verdict = rememberedVerdict(deps, key) ?? (await applyOwnerHeal(deps, ticket, key, reason));
-    if (verdict === "edit") {
+    if (verdict === "edit" || verdict === "unparsed") {
       const paused = pauseLand(
         ticket.identifier,
         pr.url,
-        "The procedure owner was edited. The next page resumes this branch.",
+        verdict === "edit"
+          ? "The procedure owner was edited. The next page resumes this branch."
+          : "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch.",
         "",
       );
       await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -3486,7 +3457,9 @@ async function spendFix(
         current.url,
         healed === "edit"
           ? "The procedure owner was edited. The next page resumes this branch."
-          : "This page already edited that owner. The next page edits it again.",
+          : healed === "unparsed"
+            ? "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch."
+            : "This page already edited that owner. The next page edits it again.",
         "",
       );
       await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -3553,7 +3526,20 @@ async function healNo(
 ): Promise<TicketResult | null> {
   let verdict = rememberedVerdict(deps, key);
   if (!(verdict === "edit" && healAlready(deps, ticket, key))) {
-    if (!verdict) verdict = await applyOwnerHeal(deps, ticket, key, reason);
+    if (!verdict) {
+      const produced = await applyOwnerHeal(deps, ticket, key, reason);
+      if (produced === "unparsed") {
+        const paused = pauseLand(
+          ticket.identifier,
+          current.url,
+          "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch.",
+          "",
+        );
+        await deps.tracker.comment(ticket.identifier, paused.detail);
+        return paused;
+      }
+      verdict = produced;
+    }
   }
   if (verdict === "edit") {
     const paused = pauseLand(

@@ -84,13 +84,16 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
       },
     },
   };
+  let lastPrompt = "";
   const worker: WorkerAdapter = {
     kind: "http",
-    async start() {
+    async start(input) {
+      lastPrompt = input.prompt ?? "";
       return { runId: "run-1" };
     },
     async join() {
-      return { status: "finished", branch: opts?.branch ?? "delivery/api-1", head: "abc", text };
+      const reply = lastPrompt.includes("Fix that owner") ? '{"heal":"edit"}' : text;
+      return { status: "finished", branch: opts?.branch ?? "delivery/api-1", head: "abc", text: reply };
     },
   };
   let merged = false;
@@ -865,7 +868,7 @@ describe("loop", () => {
       status: "finished",
       branch: "delivery/api-1",
       head: "abc",
-      text: healing ? "**Heal:** wait" : BUILDABLE,
+      text: healing ? '{"heal":"wait"}' : BUILDABLE,
     });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "quality-pending");
@@ -930,7 +933,7 @@ describe("loop", () => {
       status: "finished",
       branch: "delivery/api-1",
       head: "abc",
-      text: healing ? "**Heal:** wait" : BUILDABLE,
+      text: healing ? '{"heal":"wait"}' : BUILDABLE,
     });
     const result = await runTicket(env.deps, ticket());
     assert.equal(builds, 0);
@@ -1098,7 +1101,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -1989,7 +1992,7 @@ describe("loop", () => {
       ];
     });
     const env = harness(ground);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     const mobile = { name: "mobile", url: "https://github.com/acme/mobile", trunk: "main" };
     env.deps.pack = {
       ...pack,
@@ -2029,7 +2032,7 @@ describe("loop", () => {
       ];
     });
     const split = harness(both);
-    split.deps.ownerHeal = async () => "**Heal:** wait";
+    split.deps.ownerHeal = async () => '{"heal":"wait"}';
     split.deps.pack = {
       ...pack,
       promotionStages: [
@@ -2097,7 +2100,7 @@ describe("loop", () => {
 
   it("records a stage with no landed repos as not applicable", async () => {
     const env = harness(BUILDABLE);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       promotionStages: [
@@ -2119,7 +2122,7 @@ describe("loop", () => {
 
   it("blocks the stage that exceeds its own command timeout", async () => {
     const env = harness(BUILDABLE);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       promotionStages: [{
@@ -2147,7 +2150,7 @@ describe("loop", () => {
     assert.equal(env.state(), "Todo");
 
     const verifyEnv = harness(BUILDABLE);
-    verifyEnv.deps.ownerHeal = async () => "**Heal:** wait";
+    verifyEnv.deps.ownerHeal = async () => '{"heal":"wait"}';
     verifyEnv.deps.pack = {
       ...pack,
       promotionStages: [{
@@ -2190,7 +2193,7 @@ describe("loop", () => {
     const env = harness(BUILDABLE);
     const root = mkdtempSync(join(tmpdir(), "stage-timeout-"));
     env.deps.cwd = root;
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       agent: { url: pack.repos[0]!.url, trunk: "main" },
@@ -2246,7 +2249,7 @@ describe("loop", () => {
 
   it("does not run a later delivery stage after a blocked receipt", async () => {
     const env = harness(BUILDABLE);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       promotionStages: [
@@ -2286,7 +2289,7 @@ describe("loop", () => {
         { id: "first", target: "alpha", authorization: "deliver", promoteCommand: "promote-first", repos: ["api"], verifyCommand: "verify-first" },
       ],
     };
-    env.deps.ownerHeal = async () => "**Heal:** edit";
+    env.deps.ownerHeal = async () => '{"heal":"edit"}';
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
@@ -2321,7 +2324,7 @@ describe("loop", () => {
     let verifies = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** edit";
+      return '{"heal":"edit"}';
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
@@ -2359,7 +2362,7 @@ describe("loop", () => {
     const prompts: string[] = [];
     env.deps.ownerHeal = async ({ prompt }) => {
       prompts.push(prompt);
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     let releaseFirst: () => void = () => {};
     const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
@@ -2415,7 +2418,7 @@ describe("loop", () => {
     const prompts: string[] = [];
     env.deps.ownerHeal = async ({ prompt }) => {
       prompts.push(prompt);
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     env.deps.pack = {
       ...pack,
@@ -2467,7 +2470,7 @@ describe("loop", () => {
         verifyCommand: "verify",
       };
       env.deps.pack = { ...pack, promotionStages: [stage] };
-      env.deps.ownerHeal = async () => "**Heal:** wait";
+      env.deps.ownerHeal = async () => '{"heal":"wait"}';
       env.deps.runPackCommand = (command, _cwd, stdin) => {
         if (command !== "verify") return { status: 0, stdout: "" };
         const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
@@ -2667,7 +2670,7 @@ describe("loop", () => {
         status: "finished",
         branch: "delivery/api-1",
         head: "abc",
-        text: joins <= 2 ? BUILDABLE : "**Hypothesis:** retry the suite",
+        text: joins <= 2 ? BUILDABLE : "{\"hypothesis\":\"retry the suite\"}",
       };
     };
     const heads: string[] = [];
@@ -2714,7 +2717,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -2731,7 +2734,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -2760,7 +2763,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
@@ -2799,7 +2802,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     try {
       const result = await runTicket(env.deps, ticket({
@@ -2851,7 +2854,7 @@ describe("loop", () => {
     const prompts: string[] = [];
     env.deps.ownerHeal = async ({ prompt }) => {
       prompts.push(prompt);
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
@@ -2884,7 +2887,7 @@ describe("loop", () => {
     let heals = 0;
     quiet.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const skipped = await runTicket(quiet.deps, ticket());
     assert.equal(skipped.outcome, "land-blocked");
@@ -2926,7 +2929,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -2962,7 +2965,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     rmSync(dir, { recursive: true, force: true });
@@ -2990,7 +2993,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -3216,7 +3219,7 @@ describe("loop", () => {
       let heals = 0;
       env.deps.ownerHeal = async () => {
         heals += 1;
-        return "**Heal:** wait";
+        return '{"heal":"wait"}';
       };
       await seedLandResume(env, false, [{ repo: "api", sha }], audit("api", "recorded"));
       const result = await runTicket(env.deps, ticket());
@@ -3224,7 +3227,8 @@ describe("loop", () => {
       assert.equal(env.state(), pack.status.complete);
       assert.equal(heals, 0);
       const proof = env.deliveryState().markers.find((marker) => marker.kind === "proof-receipt")?.body ?? "";
-      assert.match(proof, /api\/test\/e2e\/orders\.spec\.ts/);
+      assert.match(proof, /"repo":"api"/);
+      assert.match(proof, /test\/e2e\/orders\.spec\.ts/);
       assert.equal(proof.includes("test/pay.spec.ts"), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -3670,7 +3674,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       const planned = shipPlan(stdin);
@@ -3993,7 +3997,7 @@ describe("loop", () => {
       env.deps.sleep = async () => {};
       env.deps.ownerHeal = async () => {
         heals += 1;
-        return "**Heal:** wait";
+        return '{"heal":"wait"}';
       };
       env.deps.runPackCommand = (command, _cwd, stdin) => {
         const planned = shipPlan(stdin);
