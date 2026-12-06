@@ -8,6 +8,7 @@ description: Universal code conduct for every Delivery Loop v2 install. One code
 The runner prepends this file to every ground and build prompt. An install does not replace it.
 
 - One code path. Extend the owner of a behavior. Do not add a second implementation that can disagree with it.
+- A source comment is not a second spec. Code is the source of truth for behavior. Do not add a comment that restates the next lines. When a source comment contradicts the code, delete the comment in the same change. Change the code to match that comment only when a test or an invariant already states the rule. Do not commit commented-out code. Keep a source comment only when the language cannot carry the constraint: why a non-obvious choice exists, an external bug or ordering limit, or a tool directive with its reason. A doc comment the contract emitter publishes stays on that emitter. A generated comment belongs to the generator. Do not strip source comments in a sweep.
 - If a behavior already has an owner, every caller uses that owner. Change that owner first. Repeating the rule in a screen, a default argument, or another constant is unfinished. The subject does not matter.
 - A measure the owner does not claim stays separate. A change that belongs in one place does not get a new shared owner.
 - When extending an owner, include the remaining callers that still do the old behavior, or name a category exclusion.
