@@ -1,6 +1,6 @@
 {
   "name": "@delivery-loop/cli",
-  "version": "2.2.47",
+  "version": "2.2.48",
   "description": "Autonomous ticket loop. Conduct rules, a durable runner, and swappable coding agents.",
   "type": "module",
   "bin": {
