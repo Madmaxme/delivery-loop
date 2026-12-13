@@ -1,6 +1,6 @@
 import { engineHealBumpInstruction } from "./engine-heal.ts";
 import { readJsonRecord } from "./packet.js";
-import type { QualityCause } from "./quality-cause.js";
+import { sameHypothesis, type QualityCause } from "./quality-cause.js";
 
 /**
  * Where a required step that returned no is fixed.
@@ -42,15 +42,54 @@ export function shipNoSignature(tail: string): string {
 /** What the heal decided. The runner does not keep its own list of failures. */
 export type HealVerdict = "edit" | "wait" | "login";
 
-/** `edit`, `wait`, or `login` from `{ "heal": ... }`. Any other text is not a decision. */
-export function healVerdict(text: string): HealVerdict | null {
-  const heal = readJsonRecord(text)?.heal;
-  if (heal === "wait" || heal === "login" || heal === "edit") return heal;
-  return null;
+export type HealChoice =
+  | { heal: "wait" }
+  | { heal: "login" }
+  | { heal: "edit"; approach: string };
+
+/** The JSON shape of one heal decision. edit carries one non-empty approach. */
+export const HEAL_DECISION_JSON =
+  '{ "heal": "edit", "approach": "..." } or { "heal": "wait" } or { "heal": "login" }';
+
+/** Land comment when an edit names the approach already stored for that step. */
+export const UNCHANGED_APPROACH =
+  "The approach did not change, so the check is not run again. The next page heals again.";
+
+export function healChoice(text: string): HealChoice | null {
+  const record = readJsonRecord(text);
+  const heal = record?.heal;
+  if (heal === "wait" || heal === "login") return { heal };
+  if (heal !== "edit" || !record) return null;
+  const approach = typeof record.approach === "string" ? record.approach.trim() : "";
+  if (!approach) return null;
+  return { heal: "edit", approach };
+}
+
+export function recordedApproach(
+  markers: readonly { kind: string; body: string }[],
+  key: string,
+): string | null {
+  let approach: string | null = null;
+  for (const marker of markers) {
+    if (marker.kind !== "owner-heal") continue;
+    const body = readJsonRecord(marker.body);
+    if (!body || body.key !== key) continue;
+    if (typeof body.approach !== "string") {
+      approach = null;
+      continue;
+    }
+    const trimmed = body.approach.trim();
+    approach = trimmed || null;
+  }
+  return approach;
+}
+
+export function repeatsRecordedApproach(previous: string | null, approach: string): boolean {
+  return sameHypothesis(previous, approach);
 }
 
 /**
- * Failure types the runner caps. The key prefix is the source of the type.
+ * Failure type stored on an owner-heal marker. The key prefix is the source of the type.
  * `other` is a heal key that matches none of those prefixes.
  */
 export const HEAL_FAILURE_TYPES = [
@@ -66,13 +105,7 @@ export const HEAL_FAILURE_TYPES = [
 
 export type HealFailureType = (typeof HEAL_FAILURE_TYPES)[number];
 
-/** Recorded attempts of one failure type. The count does not take the ticket out of the loop. */
-export const DEFAULT_HEAL_CAP = 3;
-
-export const HEAL_EXHAUSTED_LABEL = "heal-exhausted";
-
-
-/** The durable failure type for a heal key. Signature stays in the key. The cap is this type. */
+/** The failure type recorded for a heal key. The signature stays in the key. */
 export function failureTypeForHealKey(key: string): HealFailureType {
   if (key.startsWith("heal:quality:")) return "quality-red";
   if (key.startsWith("heal:merge:")) return "merge-conflict";
@@ -84,66 +117,17 @@ export function failureTypeForHealKey(key: string): HealFailureType {
   return "other";
 }
 
-export function healCapFor(
-  heal: { maxAttempts?: number; caps?: Record<string, number> } | undefined,
-  type: string,
-): number {
-  const named = heal?.caps?.[type];
-  if (typeof named === "number" && Number.isFinite(named) && named >= 0) return Math.floor(named);
-  const fallback = heal?.maxAttempts;
-  if (typeof fallback === "number" && Number.isFinite(fallback) && fallback >= 0) {
-    return Math.floor(fallback);
-  }
-  return DEFAULT_HEAL_CAP;
-}
-
-/** The failure type already stopped on this ticket. A label or the delivery-state marker is enough. */
-export function exhaustedFailureType(input: {
-  labels?: readonly string[];
-  markers?: readonly { kind: string; body: string }[];
-}): HealFailureType | "heal-exhausted" | null {
-  const labels = (input.labels ?? []).map((label) => label.toLowerCase());
-  if (labels.includes(HEAL_EXHAUSTED_LABEL)) {
-    return HEAL_FAILURE_TYPES.find((type) => labels.includes(type)) ?? "heal-exhausted";
-  }
-  const body = input.markers?.find((marker) => marker.kind === "heal-exhausted")?.body.trim().toLowerCase();
-  if (!body) return null;
-  return HEAL_FAILURE_TYPES.find((type) => type === body) ?? "heal-exhausted";
-}
-
-/** One Linear comment. The first sentence of the reason, without a pasted diff. */
-export function healExhaustedNotice(type: string, reason: string): string {
-  const compact = reason.replace(/\s+/g, " ").trim();
-  const cut = compact.split(" Terraform change for infra")[0]?.trim() ?? "";
-  const why = cut.slice(0, 400);
-  return `**Stopped.** ${type} reached its heal cap.${why ? ` ${why}` : ""} Another page will not start.`;
-}
-
-/** Linear forbids this app from creating labels. The delivery-state marker still records the cap. */
-export function labelWriteRefused(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error);
-  return /not allowed to take action/i.test(text);
-}
-
-export class HealExhaustedError extends Error {
-  readonly failureType: string;
-
-  constructor(failureType: string) {
-    super(`heal exhausted: ${failureType}`);
-    this.name = "HealExhaustedError";
-    this.failureType = failureType;
-  }
-}
-
 export function ownerHealPrompt(input: {
   reason: string;
   tokenEnv?: string;
   issue?: string;
   releaseTags?: readonly string[];
+  previousApproach?: string | null;
 }): string {
   const token = input.tokenEnv?.trim();
   const branch = input.issue?.trim() ? `engine-heal/${input.issue.trim()}` : "engine-heal/<ticket>";
   const bumped = engineHealBumpInstruction(input.releaseTags);
+  const previous = input.previousApproach?.trim() || "";
   const where = [
     "Edit the owner of the behavior that returned no.",
     "That owner may be the ticket branch, this checkout, a repo the command ships, or the package that executes this loop.",
@@ -159,16 +143,21 @@ export function ownerHealPrompt(input: {
       : "Push the runner package with the commit-actor token. Do not use GITHUB_TOKEN. An installation token must not merge that package.",
   ].join(" ");
   const decide = [
-    "End with one JSON object { \"heal\": \"edit\" | \"wait\" | \"login\" }. One fence is accepted. Any other text is not a decision.",
-    "edit changes the owner above. Land that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main.",
+    `End with one JSON object ${HEAL_DECISION_JSON}. One fence is accepted. Any other text is not a decision.`,
+    "edit names one non-empty approach and changes the owner above. Land that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main. A missing or blank approach is not a decision.",
+    "The approach is stored for that step. When the step returns no again, an edit has to name a different approach. The same approach does not run the check again, and the next page heals again.",
     "wait means the step is not broken. Do not edit. The step runs again.",
     "login means the login was rejected. Do not edit. The login is replaced and the step runs again.",
   ].join(" ");
+  const quoted = previous
+    ? `The previous approach was "${previous}". An edit has to name a different one.`
+    : "";
   return [
     "A required step returned no. Fix that owner so this no cannot happen again. One heal decides. There is no list of failure phrases.",
     input.reason,
     where,
+    quoted,
     decide,
     "One code path. A note, a watcher, or a ticket exception is not the fix.",
-  ].join("\n\n");
+  ].filter((part) => part.trim()).join("\n\n");
 }

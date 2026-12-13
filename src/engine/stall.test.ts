@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
-  DEFAULT_HEAL_CAP,
-  exhaustedFailureType,
-  healExhaustedNotice,
   failureTypeForHealKey,
-  healCapFor,
-  healVerdict,
+  healChoice,
+  HEAL_DECISION_JSON,
+  ownerHealPrompt,
+  recordedApproach,
+  repeatsRecordedApproach,
   shipNoSignature,
   stallOwner,
+  UNCHANGED_APPROACH,
 } from "./stall.ts";
 
 describe("stall", () => {
@@ -30,7 +31,7 @@ describe("stall", () => {
     assert.equal(stallOwner({ kind: "quality", cause: "environment", healsAlready: 1 }), "install");
   });
 
-  it("maps owner-edit keys to failure caps", () => {
+  it("maps a heal key to the type stored on the marker", () => {
     assert.equal(failureTypeForHealKey("heal:quality:api:red"), "quality-red");
     assert.equal(failureTypeForHealKey("heal:merge:conflict"), "merge-conflict");
     assert.equal(failureTypeForHealKey("heal:promote:stage-one"), "promote-failed");
@@ -41,27 +42,6 @@ describe("stall", () => {
     assert.equal(failureTypeForHealKey("custom:key"), "other");
   });
 
-  it("keeps configured caps and label-based exhaustion", () => {
-    assert.equal(healCapFor(undefined, "ship-failed"), DEFAULT_HEAL_CAP);
-    assert.equal(healCapFor({ maxAttempts: 5 }, "ship-failed"), 5);
-    assert.equal(healCapFor({ maxAttempts: 5, caps: { "ship-failed": 1 } }, "ship-failed"), 1);
-    assert.equal(healCapFor({ caps: { "quality-red": 0 } }, "quality-red"), 0);
-    assert.equal(exhaustedFailureType({ labels: ["heal-exhausted", "merge-conflict"] }), "merge-conflict");
-    assert.equal(exhaustedFailureType({ labels: ["heal-exhausted"] }), "heal-exhausted");
-    assert.equal(exhaustedFailureType({ labels: [] }), null);
-    assert.equal(exhaustedFailureType({
-      markers: [{ kind: "heal-exhausted", body: "promote-failed" }],
-    }), "promote-failed");
-    assert.equal(
-      healExhaustedNotice(
-        "promote-failed",
-        "qws-gha-workspace cannot read qws/verify/development. Terraform change for infra (not applied): diff",
-      ),
-      "**Stopped.** promote-failed reached its heal cap. qws-gha-workspace cannot read qws/verify/development. Another page will not start.",
-    );
-  });
-
-
   it("treats a different failure of the same command as a new no", () => {
     const social = shipNoSignature("waiting for build\nmissing required attribute socialMedia");
     const other = shipNoSignature("missing required attribute exportCompliance");
@@ -71,10 +51,38 @@ describe("stall", () => {
     assert.equal(shipNoSignature(""), "");
     assert.equal(shipNoSignature("ok"), "ok");
     assert.equal(shipNoSignature("error token abcdefghijklmnopqrstuvwxyz123456"), "error token");
-    assert.equal(healVerdict("{\"heal\":\"wait\"}"), "wait");
-    assert.equal(healVerdict("{\"heal\":\"login\"}"), "login");
-    assert.equal(healVerdict("{\"heal\":\"edit\"}"), "edit");
-    assert.equal(healVerdict("**Verdict:** BUILDABLE"), null);
-    assert.equal(healVerdict("```json\n{\"heal\":\"wait\"}\n```"), "wait");
+    assert.deepEqual(healChoice("{\"heal\":\"wait\"}"), { heal: "wait" });
+    assert.deepEqual(healChoice("{\"heal\":\"login\"}"), { heal: "login" });
+    assert.equal(healChoice("{\"heal\":\"edit\"}"), null);
+    assert.equal(healChoice("{\"heal\":\"edit\",\"approach\":\"   \"}"), null);
+    assert.deepEqual(healChoice("{\"heal\":\"edit\",\"approach\":\" fix the owner \"}"), {
+      heal: "edit",
+      approach: "fix the owner",
+    });
+    assert.equal(healChoice("**Verdict:** BUILDABLE"), null);
+    assert.deepEqual(healChoice("```json\n{\"heal\":\"wait\"}\n```"), { heal: "wait" });
+    assert.equal(repeatsRecordedApproach("Fix the owner", "fix the owner"), true);
+    assert.equal(repeatsRecordedApproach("Fix the owner", "replace the check"), false);
+    assert.equal(repeatsRecordedApproach(null, "fix the owner"), false);
+    const markers = [
+      { kind: "owner-heal", body: JSON.stringify({ key: "heal:quality:api:red", approach: "first" }) },
+      { kind: "owner-heal", body: JSON.stringify({ key: "other", approach: "elsewhere" }) },
+      { kind: "owner-heal", body: JSON.stringify({ key: "heal:quality:api:red", type: "quality-red", reason: "no" }) },
+    ];
+    assert.equal(recordedApproach(markers, "heal:quality:api:red"), null);
+    assert.equal(recordedApproach(markers, "other"), "elsewhere");
+    assert.equal(recordedApproach(markers.slice(0, 1), "heal:quality:api:red"), "first");
+  });
+
+  it("quotes the previous approach and requires a different one", () => {
+    const prompt = ownerHealPrompt({ reason: "quality failure", previousApproach: "Fix the owner" });
+    assert.match(prompt, /The previous approach was "Fix the owner"/);
+    assert.match(prompt, /An edit has to name a different one/);
+    assert.match(prompt, /The same approach does not run the check again/);
+    assert.equal(prompt.includes(HEAL_DECISION_JSON), true);
+    assert.equal(prompt.includes("missing or blank approach is not a decision"), true);
+    assert.equal(UNCHANGED_APPROACH.includes("approach did not change"), true);
+    const first = ownerHealPrompt({ reason: "quality failure" });
+    assert.equal(first.includes("previous approach"), false);
   });
 });

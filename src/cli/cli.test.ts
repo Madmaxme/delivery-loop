@@ -328,12 +328,9 @@ describe("page chain", () => {
     const dir = mkdtempSync(join(tmpdir(), "delivery-loop-chain-"));
     const paused = join(dir, "paused");
     const finished = join(dir, "finished");
-    const exhausted = join(dir, "exhausted");
     recordPageChain([{ identifier: "QUI-1", outcome: "land-blocked", detail: "next page" }], paused);
     recordPageChain([{ identifier: "QUI-1", outcome: "landed", detail: "done" }], finished);
-    recordPageChain([{ identifier: "QUI-1", outcome: "heal-exhausted", detail: "quality-red" }], exhausted);
     assert.equal(readFileSync(paused, "utf8"), "chain=true\n");
     assert.equal(existsSync(finished), false);
-    assert.equal(existsSync(exhausted), false);
   });
 });

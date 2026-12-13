@@ -79,10 +79,13 @@ import {
 } from "./quality-cause.js";
 import {
   failureTypeForHealKey,
-  HealExhaustedError,
-  healVerdict,
+  healChoice,
+  HEAL_DECISION_JSON,
   ownerHealPrompt,
+  recordedApproach,
+  repeatsRecordedApproach,
   shipNoSignature,
+  UNCHANGED_APPROACH,
   type HealVerdict,
 } from "./stall.js";
 
@@ -318,7 +321,6 @@ export type TicketResult = {
     | "journey-missing"
     | "worker-failed"
     | "worker-running"
-    | "heal-exhausted"
     | "blocked"
     | "already-complete"
     | "policy-error";
@@ -877,15 +879,6 @@ export async function runTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketR
       noteDone(deps, result);
       return result;
     }
-    if (error instanceof HealExhaustedError) {
-      const result: TicketResult = {
-        identifier: ticket.identifier,
-        outcome: "heal-exhausted",
-        detail: error.failureType,
-      };
-      noteDone(deps, result);
-      return result;
-    }
     throw error;
   }
 }
@@ -1339,13 +1332,6 @@ async function settleLand(
   try {
     return await landPull(deps, ticket, pr, orderText);
   } catch (error) {
-    if (error instanceof HealExhaustedError) {
-      return {
-        identifier: ticket.identifier,
-        outcome: "heal-exhausted",
-        detail: error.failureType,
-      };
-    }
     const paused = pauseLand(
       ticket.identifier,
       pr.url,
@@ -2924,18 +2910,30 @@ async function settleTrunk(
   let stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
   // Read a failed delivery stage again before editing its owner. A timeout already spent its budget.
   if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true)) {
-    stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
+    const approaches = await Promise.all(stages.problems.map((problem) => recordedStepApproach(deps, ticket, promoteHealKey(problem))));
+    if (approaches.some((approach) => !approach)) {
+      stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
+    }
   }
   if (stages.outcome !== "complete") {
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "wait", hold, rows: candidates, declared, receipt: carried } satisfies LandResume));
     let resumed = false;
+    let unchanged = false;
     for (const problem of stages.problems) {
-      const signature = shipNoSignature(problem.reason) || problem.reason;
-      const verdict = await applyOwnerHeal(deps, ticket, `heal:promote:${problem.stage.id}:${signature}`, stageProblemText(problem));
+      const verdict = await applyOwnerHeal(deps, ticket, promoteHealKey(problem), stageProblemText(problem));
       if (verdict === "edit") resumed = true;
+      if (verdict === "unchanged") unchanged = true;
       if (problem.outcome === "blocked" || problem.outcome === "parked") {
         await deps.tracker.comment(ticket.identifier, `Promotion stage ${problem.stage.id} is blocked: ${problem.reason}`);
       }
+    }
+    if (unchanged && !resumed) {
+      await deps.tracker.comment(ticket.identifier, UNCHANGED_APPROACH);
+      return {
+        identifier: ticket.identifier,
+        outcome: "land-blocked",
+        detail: UNCHANGED_APPROACH,
+      };
     }
     if (resumed) {
       return {
@@ -3366,15 +3364,15 @@ function healAlready(deps: LoopDeps, ticket: Ticket, key: string): boolean {
  * One edit of the owner of a step that returned no.
  * A second call for the same key does not start a worker.
  * The page stops so the next page checks out the edited trunk.
- * Earlier attempts do not take the ticket out of the loop.
  */
 async function applyOwnerHeal(
   deps: LoopDeps,
   ticket: Ticket,
   key: string,
   reason: string,
-): Promise<HealVerdict | "unparsed"> {
+): Promise<HealVerdict | "unparsed" | "unchanged"> {
   if (healAlready(deps, ticket, key)) return "wait";
+  const prior = await recordedStepApproach(deps, ticket, key);
   const type = failureTypeForHealKey(key);
   const home = agentHome(deps.pack);
   const prompt = ownerHealPrompt({
@@ -3382,6 +3380,7 @@ async function applyOwnerHeal(
     tokenEnv: deps.pack.commitActorTokenEnv,
     issue: ticket.identifier,
     releaseTags: releaseTagsForHeal(),
+    previousApproach: prior,
   });
   const eligibility = await checkEligibility(deps, ticket);
   if (eligibility.outcome !== "eligible") throw new EligibilityGateError(eligibility);
@@ -3393,27 +3392,66 @@ async function applyOwnerHeal(
     await noteLiveRun(deps, ticket, "build", started.runId);
     text = (await finishWorker(deps.worker, started.runId)).text;
   }
-  const verdict = healVerdict(text);
-  if (!verdict) {
-    if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
-    deps.pageControl.stop = true;
+  const choice = healChoice(text);
+  if (!choice) {
+    stopHealPage(deps);
     return "unparsed";
   }
+  if (choice.heal === "edit" && repeatsRecordedApproach(prior, choice.approach)) {
+    stopHealPage(deps);
+    return "unchanged";
+  }
   const recorded = await readDeliveryState(deps, ticket);
+  const approach = choice.heal === "edit" ? choice.approach : prior;
   await writeDeliveryState(deps, ticket, {
     ...recorded,
     markers: [...recorded.markers, {
       kind: "owner-heal",
-      body: JSON.stringify({ key, type, reason }),
+      body: JSON.stringify({
+        key,
+        type,
+        reason,
+        ...(approach ? { approach } : {}),
+      }),
       createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
     }],
   });
-  rememberVerdict(deps, key, verdict);
-  if (verdict !== "edit") return verdict;
+  rememberVerdict(deps, key, choice.heal);
+  if (choice.heal !== "edit") return choice.heal;
   if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
   deps.pageControl.healed.push(key);
   deps.pageControl.stop = true;
   return "edit";
+}
+
+function stopHealPage(deps: LoopDeps): void {
+  if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
+  deps.pageControl.stop = true;
+}
+
+async function recordedStepApproach(deps: LoopDeps, ticket: Ticket, key: string): Promise<string | null> {
+  return recordedApproach((await readDeliveryState(deps, ticket)).markers, key);
+}
+
+function promoteHealKey(problem: { stage: { id: string }; reason: string }): string {
+  const signature = shipNoSignature(problem.reason) || problem.reason;
+  return `heal:promote:${problem.stage.id}:${signature}`;
+}
+
+function unparsedHealDetail(): string {
+  return `Heal did not return ${HEAL_DECISION_JSON}. Nothing was edited. The next page resumes this branch.`;
+}
+
+async function confirmFailedStep(
+  deps: LoopDeps,
+  ticket: Ticket,
+  key: string,
+  seen: Set<string>,
+): Promise<boolean> {
+  if (seen.has(key)) return false;
+  if (await recordedStepApproach(deps, ticket, key)) return false;
+  seen.add(key);
+  return true;
 }
 
 function pauseLand(identifier: string, url: string, reason: string, tail = "The sweep continues with the next ticket."): TicketResult {
@@ -3436,13 +3474,15 @@ async function explainQuality(
     const key = `heal:${quality.state}:${signature}`;
     const reason = `Quality returned no on ${pr.url}. ${quality.detail}`;
     const verdict = rememberedVerdict(deps, key) ?? (await applyOwnerHeal(deps, ticket, key, reason));
-    if (verdict === "edit" || verdict === "unparsed") {
+    if (verdict === "edit" || verdict === "unparsed" || verdict === "unchanged") {
       const paused = pauseLand(
         ticket.identifier,
         pr.url,
         verdict === "edit"
           ? "The procedure owner was edited. The next page resumes this branch."
-          : "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch.",
+          : verdict === "unchanged"
+            ? UNCHANGED_APPROACH
+            : unparsedHealDetail(),
         "",
       );
       await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -3492,9 +3532,11 @@ async function spendFix(
         current.url,
         healed === "edit"
           ? "The procedure owner was edited. The next page resumes this branch."
-          : healed === "unparsed"
-            ? "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch."
-            : "This page already edited that owner. The next page edits it again.",
+          : healed === "unchanged"
+            ? UNCHANGED_APPROACH
+            : healed === "unparsed"
+              ? unparsedHealDetail()
+              : "This page already edited that owner. The next page edits it again.",
         "",
       );
       await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -3563,11 +3605,11 @@ async function healNo(
   if (!(verdict === "edit" && healAlready(deps, ticket, key))) {
     if (!verdict) {
       const produced = await applyOwnerHeal(deps, ticket, key, reason);
-      if (produced === "unparsed") {
+      if (produced === "unparsed" || produced === "unchanged") {
         const paused = pauseLand(
           ticket.identifier,
           current.url,
-          "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch.",
+          produced === "unchanged" ? UNCHANGED_APPROACH : unparsedHealDetail(),
           "",
         );
         await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -3714,10 +3756,7 @@ async function commitLand(
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       const mergeKey = `heal:merge:${shipNoSignature(reason) || "merge"}`;
-      if (!rechecked.has(mergeKey)) {
-        rechecked.add(mergeKey);
-        continue;
-      }
+      if (await confirmFailedStep(deps, ticket, mergeKey, rechecked)) continue;
       if (ownerOnlyLandFailure(error)) {
         const paused = pauseLand(
           ticket.identifier,
@@ -3768,10 +3807,7 @@ async function landPull(
     if (quality.state === "failure") {
       const signature = shipNoSignature(quality.detail) || "quality";
       const qualityKey = `heal:quality:${current.repo.name}:${signature}`;
-      if (!rechecked.has(qualityKey)) {
-        rechecked.add(qualityKey);
-        continue;
-      }
+      if (await confirmFailedStep(deps, ticket, qualityKey, rechecked)) continue;
       const repair = await repairContext(deps, ticket, current);
       const paused = await healNo(
         deps,
@@ -3801,9 +3837,13 @@ async function landPull(
       conflictHidesChecks = peek.state === "conflict";
     }
     if (design && design.state !== "success" && !conflictHidesChecks) {
-      const designKey = `heal:quality:${current.repo.name}:design-${design.state}`;
-      if (!rechecked.has(designKey)) {
-        rechecked.add(designKey);
+      if (design.state === "pending") {
+        const designKey = `heal:quality:${current.repo.name}:design-${design.state}`;
+        if (!rechecked.has(designKey)) {
+          rechecked.add(designKey);
+          continue;
+        }
+      } else if (await confirmFailedStep(deps, ticket, `heal:quality:${current.repo.name}:design-check`, rechecked)) {
         continue;
       }
       if (design.state === "pending") {
@@ -4427,6 +4467,7 @@ async function finishShipBody(deps: LoopDeps, ticket: Ticket, id: string, result
       `install:ship:${problem.stage.id}:${signature}`,
       stageProblemText(problem),
     );
+    if (verdict === "unchanged") await deps.tracker.comment(ticket.identifier, UNCHANGED_APPROACH);
     if (verdict === "login") refreshGithubToken(process.env, deps.pack);
     await writeShipRetry(deps, ticket, problem.stage.id, problem.reason, "broken", undefined, problem.step);
     return { exitCode: 0, lines: [`${id} RETRY ${problem.reason}`], parked: false, shipped: false };

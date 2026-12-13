@@ -92,7 +92,9 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
       return { runId: "run-1" };
     },
     async join() {
-      const reply = lastPrompt.includes("Fix that owner") ? '{"heal":"edit"}' : text;
+      const reply = lastPrompt.includes("Fix that owner")
+        ? '{"heal":"edit","approach":"fix the owner of this no"}'
+        : text;
       return { status: "finished", branch: opts?.branch ?? "delivery/api-1", head: "abc", text: reply };
     },
   };
@@ -2442,7 +2444,7 @@ describe("loop", () => {
         { id: "first", target: "alpha", authorization: "deliver", promoteCommand: "promote-first", repos: ["api"], verifyCommand: "verify-first" },
       ],
     };
-    env.deps.ownerHeal = async () => '{"heal":"edit"}';
+    env.deps.ownerHeal = async () => '{"heal":"edit","approach":"fix the stage owner"}';
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
@@ -2477,7 +2479,7 @@ describe("loop", () => {
     let verifies = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return '{"heal":"edit"}';
+      return '{"heal":"edit","approach":"fix the stage owner"}';
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
@@ -3505,20 +3507,103 @@ describe("loop", () => {
     assert.equal(env.merged(), false);
   });
 
-  it("heals a red quality check again after earlier attempts", async () => {
+  it("does not treat an edit without an approach as a decision", async () => {
     const env = harness(BUILDABLE);
-    const prompts: string[] = [];
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    env.deps.worker.start = async (input) => {
-      prompts.push(input.prompt);
-      return start(input);
-    };
-    env.deps.pack = { ...pack, heal: { caps: { "quality-red": 0 } } };
     env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    env.deps.ownerHeal = async () => '{"heal":"edit"}';
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /Nothing was edited/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), false);
+  });
+
+  it("stores the first edit approach and pauses for the next page", async () => {
+    const env = harness(BUILDABLE);
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerHeal = async () => '{"heal":"edit","approach":"fix the owner"}';
     const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted", "quality-red"] }));
     assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.match(result.detail, /next page resumes/);
     assert.equal(needsNextPage([result]), true);
-    assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 1);
+    assert.equal(env.deps.pageControl?.stop, true);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 1);
+    const body = JSON.parse(heals[0]?.body ?? "{}") as { key: string; type: string; reason: string; approach: string };
+    assert.equal(body.key, "heal:quality:api:quality failure");
+    assert.equal(body.type, "quality-red");
+    assert.equal(body.approach, "fix the owner");
+    assert.match(body.reason, /quality failure/);
+    assert.equal(checks, 2);
+  });
+
+  it("does not run the check again when a later no repeats the approach", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", approach: "Fix the owner" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    const prompts: string[] = [];
+    env.deps.ownerHeal = async ({ prompt }) => {
+      prompts.push(prompt);
+      return '{"heal":"edit","approach":"fix the owner"}';
+    };
+    const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted"] }));
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /approach did not change/);
+    assert.match(result.detail, /check is not run again/);
+    assert.match(result.detail, /next page heals again/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(checks, 1);
+    assert.equal(env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal").length, 1);
+    assert.match(prompts[0] ?? "", /The previous approach was "Fix the owner"/);
+    assert.equal(env.merged(), false);
+  });
+
+  it("records a different approach on a later no as a new edit", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", approach: "Fix the owner" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerHeal = async () => '{"heal":"edit","approach":"replace the checker"}';
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(checks, 1);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 2);
+    const body = JSON.parse(heals[1]?.body ?? "{}") as { approach: string; key: string };
+    assert.equal(body.key, key);
+    assert.equal(body.approach, "replace the checker");
   });
 
   it("keeps the stage command error in the failure", () => {

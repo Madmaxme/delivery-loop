@@ -341,17 +341,6 @@ export type ProjectPack = {
    * Waits start at one second and double. The sum stops at `maxWaitMs`.
    */
   transient?: { maxAttempts?: number; maxWaitMs?: number };
-  /**
-   * Heal attempts per failure type, counted from v2 `owner-heal` state markers.
-   * `maxAttempts` is the default. `caps` overrides one type.
-   * Types: quality-red, merge-conflict, promote-failed, ship-failed,
-   * quality-pending, quality-unscheduled, runner-blocked, other.
-   * Absent means 3.
-   */
-  heal?: {
-    maxAttempts?: number;
-    caps?: Record<string, number>;
-  };
 };
 
 export function defaultStatus(): { intake: string } {
