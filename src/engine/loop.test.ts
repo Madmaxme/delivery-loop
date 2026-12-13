@@ -50,6 +50,11 @@ function ticket(overrides: Partial<Ticket> = {}): Ticket {
   };
 }
 
+function quotedEdit(prompt: string, owner = "api/src/owner.ts"): string {
+  const reason = (prompt.split("\n\n")[1] ?? "").replace(/\s+/g, " ").trim();
+  return JSON.stringify({ heal: "edit", cause: reason, owner });
+}
+
 function harness(text: string, opts?: { quality?: "success" | "failure" | "pending"; branch?: string }) {
   const comments: string[] = [];
   const labels: string[] = [];
@@ -92,7 +97,9 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
       return { runId: "run-1" };
     },
     async join() {
-      const reply = lastPrompt.includes("Fix that owner") ? '{"heal":"edit"}' : text;
+      const reply = lastPrompt.includes("Fix that owner")
+        ? quotedEdit(lastPrompt)
+        : text;
       return { status: "finished", branch: opts?.branch ?? "delivery/api-1", head: "abc", text: reply };
     },
   };
@@ -148,6 +155,9 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
       forge,
       invariantsMarkdown: invariants,
       maxQualityPolls: 1,
+      async ownerChange() {
+        return "changed" as const;
+      },
       report() {},
     },
   };
@@ -2442,7 +2452,7 @@ describe("loop", () => {
         { id: "first", target: "alpha", authorization: "deliver", promoteCommand: "promote-first", repos: ["api"], verifyCommand: "verify-first" },
       ],
     };
-    env.deps.ownerHeal = async () => '{"heal":"edit"}';
+    env.deps.ownerHeal = async ({ prompt }) => quotedEdit(prompt);
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
@@ -2475,9 +2485,9 @@ describe("loop", () => {
     };
     let heals = 0;
     let verifies = 0;
-    env.deps.ownerHeal = async () => {
+    env.deps.ownerHeal = async ({ prompt }) => {
       heals += 1;
-      return '{"heal":"edit"}';
+      return quotedEdit(prompt);
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
@@ -3505,20 +3515,306 @@ describe("loop", () => {
     assert.equal(env.merged(), false);
   });
 
-  it("heals a red quality check again after earlier attempts", async () => {
+  it("does not treat a cause that is not in the failure as a decision", async () => {
     const env = harness(BUILDABLE);
-    const prompts: string[] = [];
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    env.deps.worker.start = async (input) => {
-      prompts.push(input.prompt);
-      return start(input);
-    };
-    env.deps.pack = { ...pack, heal: { caps: { "quality-red": 0 } } };
     env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "reworded sentence about the owner",
+      owner: "api/src/owner.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /Nothing was edited/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), false);
+    assert.equal(env.merged(), false);
+  });
+
+  it("does not write a marker when the quoted cause does not change an existing file", async () => {
+    const diffs = ["new-file", "comment-only", "test-only", "missing"] as const;
+    for (const diff of diffs) {
+      const env = harness(BUILDABLE);
+      let checks = 0;
+      env.deps.forge.quality = async () => {
+        checks += 1;
+        return { state: "failure", detail: "quality failure" };
+      };
+      env.deps.ownerChange = async () => diff;
+      env.deps.ownerHeal = async () => JSON.stringify({
+        heal: "edit",
+        cause: "quality failure",
+        owner: "api/src/owner.ts",
+      });
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "land-blocked", diff);
+      assert.match(result.detail, /did not quote a new line/);
+      assert.match(result.detail, /check is not run again/);
+      assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), false, diff);
+      assert.equal(checks, 2, diff);
+      assert.equal(env.merged(), false, diff);
+    }
+    const closed = harness(BUILDABLE);
+    delete closed.deps.ownerChange;
+    let closedChecks = 0;
+    closed.deps.forge.quality = async () => {
+      closedChecks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    closed.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "api/src/owner.ts",
+    });
+    const closedResult = await runTicket(closed.deps, ticket());
+    assert.equal(closedResult.outcome, "land-blocked");
+    assert.match(closedResult.detail, /did not quote a new line/);
+    assert.equal(closed.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), false);
+    assert.equal(closedChecks, 2);
+  });
+
+  it("reads the landed diff from the pack checkout when the probe is absent", async () => {
+    const root = mkdtempSync(join(tmpdir(), "owner-change-"));
+    const bare = join(root, "origin.git");
+    const checkout = join(root, "api");
+    const git = (args: string[], dir = checkout) => {
+      const run = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+      assert.equal(run.status, 0, `${args.join(" ")}\n${run.stderr ?? ""}`);
+    };
+    assert.equal(spawnSync("git", ["init", "--bare", "-b", "main", bare], { encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["init", "-b", "main", checkout], { encoding: "utf8" }).status, 0);
+    git(["config", "user.email", "dev@example.com"]);
+    git(["config", "user.name", "Dev"]);
+    mkdirSync(join(checkout, "src"));
+    writeFileSync(join(checkout, "src/owner.ts"), "export const owner = 1;\n");
+    git(["add", "src/owner.ts"]);
+    git(["commit", "-m", "add owner"]);
+    writeFileSync(join(checkout, "src/owner.ts"), "export const owner = 2;\n");
+    git(["add", "src/owner.ts"]);
+    git(["commit", "-m", "change owner"]);
+    git(["remote", "add", "origin", bare]);
+    git(["push", "origin", "main"]);
+    const changed = harness(BUILDABLE);
+    delete changed.deps.ownerChange;
+    changed.deps.cwd = root;
+    changed.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    changed.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "api/src/owner.ts",
+    });
+    const changedResult = await runTicket(changed.deps, ticket());
+    assert.equal(changedResult.outcome, "land-blocked");
+    assert.match(changedResult.detail, /procedure owner was edited/);
+    const changedBody = JSON.parse(
+      changed.deliveryState().markers.find((marker) => marker.kind === "owner-heal")?.body ?? "{}",
+    ) as { cause: string; owner: string };
+    assert.equal(changedBody.cause, "quality failure");
+    assert.equal(changedBody.owner, "api/src/owner.ts");
+
+    writeFileSync(join(checkout, "src/fresh.ts"), "export const fresh = 1;\n");
+    git(["add", "src/fresh.ts"]);
+    git(["commit", "-m", "add fresh"]);
+    git(["push", "origin", "main"]);
+    const added = harness(BUILDABLE);
+    delete added.deps.ownerChange;
+    added.deps.cwd = root;
+    added.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    added.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "api/src/fresh.ts",
+    });
+    const addedResult = await runTicket(added.deps, ticket());
+    assert.equal(addedResult.outcome, "land-blocked");
+    assert.match(addedResult.detail, /did not quote a new line/);
+    assert.equal(added.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), false);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("reads the open engine-heal branch for a runner owner", async () => {
+    const root = mkdtempSync(join(tmpdir(), "runner-change-"));
+    const bare = join(root, "origin.git");
+    const checkout = join(root, "runner");
+    const git = (args: string[]) => {
+      const run = spawnSync("git", ["-C", checkout, ...args], { encoding: "utf8" });
+      assert.equal(run.status, 0, `${args.join(" ")}\n${run.stderr ?? ""}`);
+    };
+    assert.equal(spawnSync("git", ["init", "--bare", "-b", "main", bare], { encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["init", "-b", "main", checkout], { encoding: "utf8" }).status, 0);
+    git(["config", "user.email", "dev@example.com"]);
+    git(["config", "user.name", "Dev"]);
+    mkdirSync(join(checkout, "src/engine"), { recursive: true });
+    writeFileSync(join(checkout, "src/engine/stall.ts"), "export const rule = 1;\n");
+    git(["add", "src/engine/stall.ts"]);
+    git(["commit", "-m", "add stall"]);
+    git(["remote", "add", "origin", bare]);
+    git(["push", "origin", "main"]);
+    git(["checkout", "-b", "engine-heal/API-1"]);
+    writeFileSync(join(checkout, "src/engine/stall.ts"), "export const rule = 2;\n");
+    git(["add", "src/engine/stall.ts"]);
+    git(["commit", "-m", "change stall"]);
+    git(["push", "origin", "engine-heal/API-1"]);
+    const env = harness(BUILDABLE);
+    delete env.deps.ownerChange;
+    env.deps.cwd = checkout;
+    env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "runner/src/engine/stall.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.equal(env.merged(), false);
+    const body = JSON.parse(
+      env.deliveryState().markers.find((marker) => marker.kind === "owner-heal")?.body ?? "{}",
+    ) as { owner: string };
+    assert.equal(body.owner, "runner/src/engine/stall.ts");
+    const branch = spawnSync("git", ["-C", bare, "rev-parse", "--verify", "refs/heads/engine-heal/API-1"], { encoding: "utf8" });
+    assert.equal(branch.status, 0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("stores the first edit cause and owner and pauses for the next page", async () => {
+    const env = harness(BUILDABLE);
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "api/src/owner.ts",
+    });
     const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted", "quality-red"] }));
     assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.match(result.detail, /next page resumes/);
     assert.equal(needsNextPage([result]), true);
-    assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 1);
+    assert.equal(env.deps.pageControl?.stop, true);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 1);
+    const body = JSON.parse(heals[0]?.body ?? "{}") as { key: string; type: string; reason: string; cause: string; owner: string; approach?: string };
+    assert.equal(body.key, "heal:quality:api:quality failure");
+    assert.equal(body.type, "quality-red");
+    assert.equal(body.cause, "quality failure");
+    assert.equal(body.owner, "api/src/owner.ts");
+    assert.equal(body.approach, undefined);
+    assert.match(body.reason, /quality failure/);
+    assert.equal(checks, 2);
+  });
+
+  it("does not write a second marker when the same cause and owner are repeated", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", cause: "quality failure", owner: "api/src/owner.ts" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerChange = async () => "changed";
+    const prompts: string[] = [];
+    env.deps.ownerHeal = async ({ prompt }) => {
+      prompts.push(prompt);
+      return JSON.stringify({ heal: "edit", cause: "quality   failure", owner: "api/src/owner.ts" });
+    };
+    const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted"] }));
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /did not quote a new line/);
+    assert.match(result.detail, /check is not run again/);
+    assert.match(result.detail, /next page heals again/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(checks, 1);
+    assert.equal(env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal").length, 1);
+    assert.match(prompts[0] ?? "", /The previous edit quoted "quality failure" in `api\/src\/owner.ts`/);
+    assert.equal(env.merged(), false);
+  });
+
+  it("records a different line from the failure as a new edit when that file changed", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", cause: "quality failure", owner: "api/src/owner.ts" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerChange = async () => "changed";
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "Quality returned no on `api` branch `delivery/api-1`.",
+      owner: "api/src/owner.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(checks, 1);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 2);
+    const body = JSON.parse(heals[1]?.body ?? "{}") as { cause: string; owner: string; key: string };
+    assert.equal(body.key, key);
+    assert.equal(body.cause, "Quality returned no on `api` branch `delivery/api-1`.");
+    assert.equal(body.owner, "api/src/owner.ts");
+  });
+
+  it("records a different existing file as a new edit when that file changed", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", cause: "quality failure", owner: "api/src/owner.ts" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    const seen: string[] = [];
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerChange = async ({ owner }) => {
+      seen.push(owner);
+      return "changed";
+    };
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "api/src/other.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.equal(checks, 1);
+    assert.deepEqual(seen, ["api/src/other.ts"]);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 2);
+    const body = JSON.parse(heals[1]?.body ?? "{}") as { cause: string; owner: string };
+    assert.equal(body.cause, "quality failure");
+    assert.equal(body.owner, "api/src/other.ts");
   });
 
   it("keeps the stage command error in the failure", () => {

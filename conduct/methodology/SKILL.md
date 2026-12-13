@@ -75,20 +75,7 @@ A ship stage opens a heal only when its command returns outcome `broken`. `parke
 
 When the owner is this package, the edit opens a pull request on `engine-heal/<ticket>` with the `engine-heal` label. Routine heals use the next patch after the highest `v*` tag; `engineHealBumpVersion` remains patch-only. The planned v2.0.0 release is the separately authorized greater-version bump over main's current package version, not output from the routine helper. The opener commits `package.json` and `package-lock.json` and pushes with the commit-actor token. The `pull_request` quality check gates that head. Only the engine-heal workflow squash-merges and writes the tag and GitHub release. A pull request without a greater version gets a comment and stops. Clients pin the tag when they need the change.
 
-Each failure type has a cap. The default is 3. `heal.maxAttempts` changes the default. `heal.caps.<type>` overrides one type. The count is the `OWNER_HEAL` comments of that type on the ticket, so it survives the next run. At the cap the engine writes the labels and the exhausted comment and stops. A failed write of the `OWNER_HEAL` comment fails the heal. The attempt is not counted, so the cap cannot be skipped by ignoring that error.
-
-```yaml
-heal:
-  maxAttempts: 3
-  caps:
-    quality-red: 3
-    merge-conflict: 3
-    promote-failed: 3
-    ship-failed: 3
-    quality-pending: 3
-    quality-unscheduled: 3
-    runner-blocked: 3
-```
+An edit quotes one line from the failure as `cause` and names the existing file that owns that behavior as `owner` (`<repo>/<path>`, or `runner/<path>` for this package). Those are stored on the `owner-heal` marker beside the key, the failure type, and the reason. The diff has to change that existing file. A new file, a comment-only diff, or a test that only accepts the failure does not count. The next page loads that trunk and runs the check. When this failure was already healed, the edit has to quote a different line from this failure or name a different existing file, and change that file. A reworded cause is not a new edit. The same cause and the same owner do not run the check again, and the next page heals again. There is no attempt count. Nothing takes the ticket out of the loop for repeating a step.
 
 ## What a client adds
 
