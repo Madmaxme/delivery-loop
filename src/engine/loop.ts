@@ -78,15 +78,19 @@ import {
   type QualitySample,
 } from "./quality-cause.js";
 import {
+  classifyOwnerDiff,
+  editCounts,
   failureTypeForHealKey,
   healChoice,
   HEAL_DECISION_JSON,
   ownerHealPrompt,
-  recordedApproach,
-  repeatsRecordedApproach,
+  parseHealOwner,
+  recordedDiagnosis,
   shipNoSignature,
   UNCHANGED_APPROACH,
+  type HealDiagnosis,
   type HealVerdict,
+  type OwnerChangeKind,
 } from "./stall.js";
 
 export type LoopDeps = {
@@ -125,6 +129,11 @@ export type LoopDeps = {
    * An explicit command may open the same owner edit; sweep otherwise uses
    */
   ownerHeal?: (input: { prompt: string; repoUrl: string; baseRef: string }) => Promise<void | string>;
+  /**
+   * Whether the named owner file changed on the landed commit.
+   * Tests pass this. The default reads git and returns `missing` when it cannot.
+   */
+  ownerChange?: (input: { owner: string; ticket: string }) => Promise<OwnerChangeKind> | OwnerChangeKind;
   /** Runs `qualityCommand` when `check` is `command`. Default runs it in the checkout. */
   runCommand?: (
     command: string,
@@ -2910,8 +2919,8 @@ async function settleTrunk(
   let stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
   // Read a failed delivery stage again before editing its owner. A timeout already spent its budget.
   if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true)) {
-    const approaches = await Promise.all(stages.problems.map((problem) => recordedStepApproach(deps, ticket, promoteHealKey(problem))));
-    if (approaches.some((approach) => !approach)) {
+    const known = await Promise.all(stages.problems.map((problem) => recordedStepDiagnosis(deps, ticket, promoteHealKey(problem))));
+    if (known.some((diagnosis) => !diagnosis)) {
       stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
     }
   }
@@ -3372,7 +3381,7 @@ async function applyOwnerHeal(
   reason: string,
 ): Promise<HealVerdict | "unparsed" | "unchanged"> {
   if (healAlready(deps, ticket, key)) return "wait";
-  const prior = await recordedStepApproach(deps, ticket, key);
+  const prior = await recordedStepDiagnosis(deps, ticket, key);
   const type = failureTypeForHealKey(key);
   const home = agentHome(deps.pack);
   const prompt = ownerHealPrompt({
@@ -3380,7 +3389,8 @@ async function applyOwnerHeal(
     tokenEnv: deps.pack.commitActorTokenEnv,
     issue: ticket.identifier,
     releaseTags: releaseTagsForHeal(),
-    previousApproach: prior,
+    previousCause: prior?.cause,
+    previousOwner: prior?.owner,
   });
   const eligibility = await checkEligibility(deps, ticket);
   if (eligibility.outcome !== "eligible") throw new EligibilityGateError(eligibility);
@@ -3392,17 +3402,22 @@ async function applyOwnerHeal(
     await noteLiveRun(deps, ticket, "build", started.runId);
     text = (await finishWorker(deps.worker, started.runId)).text;
   }
-  const choice = healChoice(text);
+  const choice = healChoice(text, reason, deps.pack.repos.map((repo) => repo.name));
   if (!choice) {
     stopHealPage(deps);
     return "unparsed";
   }
-  if (choice.heal === "edit" && repeatsRecordedApproach(prior, choice.approach)) {
-    stopHealPage(deps);
-    return "unchanged";
+  if (choice.heal === "edit") {
+    const diff = deps.ownerChange
+      ? await deps.ownerChange({ owner: choice.owner, ticket: ticket.identifier })
+      : defaultOwnerChange(deps, ticket, choice.owner);
+    if (!editCounts(prior, choice, diff)) {
+      stopHealPage(deps);
+      return "unchanged";
+    }
   }
+  const diagnosis: HealDiagnosis | null = choice.heal === "edit" ? { cause: choice.cause, owner: choice.owner } : prior;
   const recorded = await readDeliveryState(deps, ticket);
-  const approach = choice.heal === "edit" ? choice.approach : prior;
   await writeDeliveryState(deps, ticket, {
     ...recorded,
     markers: [...recorded.markers, {
@@ -3411,7 +3426,7 @@ async function applyOwnerHeal(
         key,
         type,
         reason,
-        ...(approach ? { approach } : {}),
+        ...(diagnosis ? { cause: diagnosis.cause, owner: diagnosis.owner } : {}),
       }),
       createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
     }],
@@ -3424,13 +3439,60 @@ async function applyOwnerHeal(
   return "edit";
 }
 
+function gitText(dir: string, args: string[]): { status: number; stdout: string } | null {
+  if (!existsSync(join(dir, ".git"))) return null;
+  const run = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout: 15000 });
+  if (run.error || run.status === null) return null;
+  return { status: run.status, stdout: run.stdout ?? "" };
+}
+
+function gitOk(dir: string, args: string[]): boolean {
+  const run = gitText(dir, args);
+  return run !== null && run.status === 0;
+}
+
+function defaultOwnerChange(deps: LoopDeps, ticket: Ticket, owner: string): OwnerChangeKind {
+  const parsed = parseHealOwner(owner, deps.pack.repos.map((repo) => repo.name));
+  if (!parsed) return "missing";
+  const cwd = deps.cwd ?? process.cwd();
+  let dir = cwd;
+  let base = "";
+  let head = "";
+  if (parsed.repo === "runner") {
+    const trunk = agentHome(deps.pack).trunk;
+    const branch = `engine-heal/${ticket.identifier}`;
+    if (!gitOk(dir, ["fetch", "origin", trunk]) || !gitOk(dir, ["fetch", "origin", branch])) return "missing";
+    base = `origin/${trunk}`;
+    head = `origin/${branch}`;
+  } else {
+    const spec = repoByName(deps.pack, parsed.repo);
+    if (!spec) return "missing";
+    dir = repoCheckoutDir(cwd, spec, deps.pack);
+    if (!gitOk(dir, ["fetch", "origin", spec.trunk])) return "missing";
+    base = `origin/${spec.trunk}^`;
+    head = `origin/${spec.trunk}`;
+  }
+  if (!gitOk(dir, ["rev-parse", "--verify", base])) return "missing";
+  const names = gitText(dir, ["diff", "--name-only", base, head]);
+  const patch = gitText(dir, ["diff", "-U0", base, head, "--", parsed.path]);
+  if (!names || !patch || names.status !== 0 || patch.status !== 0) return "missing";
+  const parent = gitText(dir, ["cat-file", "-e", `${base}:${parsed.path}`]);
+  const changedPaths = names.stdout.split("\n").map((line) => line.trim().replace(/^"|"$/g, "")).filter(Boolean);
+  return classifyOwnerDiff({
+    path: parsed.path,
+    patch: patch.stdout,
+    existedOnParent: parent?.status === 0,
+    changedPaths,
+  });
+}
+
 function stopHealPage(deps: LoopDeps): void {
   if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
   deps.pageControl.stop = true;
 }
 
-async function recordedStepApproach(deps: LoopDeps, ticket: Ticket, key: string): Promise<string | null> {
-  return recordedApproach((await readDeliveryState(deps, ticket)).markers, key);
+async function recordedStepDiagnosis(deps: LoopDeps, ticket: Ticket, key: string): Promise<HealDiagnosis | null> {
+  return recordedDiagnosis((await readDeliveryState(deps, ticket)).markers, key);
 }
 
 function promoteHealKey(problem: { stage: { id: string }; reason: string }): string {
@@ -3449,7 +3511,7 @@ async function confirmFailedStep(
   seen: Set<string>,
 ): Promise<boolean> {
   if (seen.has(key)) return false;
-  if (await recordedStepApproach(deps, ticket, key)) return false;
+  if (await recordedStepDiagnosis(deps, ticket, key)) return false;
   seen.add(key);
   return true;
 }

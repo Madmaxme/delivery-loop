@@ -45,47 +45,158 @@ export type HealVerdict = "edit" | "wait" | "login";
 export type HealChoice =
   | { heal: "wait" }
   | { heal: "login" }
-  | { heal: "edit"; approach: string };
+  | { heal: "edit"; cause: string; owner: string };
 
-/** The JSON shape of one heal decision. edit carries one non-empty approach. */
+export type HealDiagnosis = { cause: string; owner: string };
+
+export type OwnerChangeKind = "changed" | "missing" | "new-file" | "comment-only" | "test-only";
+
 export const HEAL_DECISION_JSON =
-  '{ "heal": "edit", "approach": "..." } or { "heal": "wait" } or { "heal": "login" }';
+  '{ "heal": "edit", "cause": "<line copied from the failure>", "owner": "<repo>/<path>" } or { "heal": "wait" } or { "heal": "login" }';
 
-/** Land comment when an edit names the approach already stored for that step. */
+export const HEAL_EDIT_RULE = [
+  "Read the failure.",
+  "Quote one line from it as `cause`.",
+  "Name the file that already owns that behavior as `owner`.",
+  "Change that file.",
+  "A new file, a comment-only diff, or a test that only accepts the failure does not count.",
+  "If that file cannot hold the rule, change the file that does.",
+  "Do not add a second implementation beside it.",
+  "When this failure was already healed, quote a different line from this failure or name a different existing file, and change that file.",
+  "A reworded cause is not a new edit.",
+].join(" ");
+
 export const UNCHANGED_APPROACH =
-  "The approach did not change, so the check is not run again. The next page heals again.";
+  "The edit did not quote a new line from this failure and change the file that owns it, so the check is not run again. The next page heals again.";
 
-export function healChoice(text: string): HealChoice | null {
+function collapseSpace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+export function quotedCause(cause: string, failure: string): string | null {
+  const line = collapseSpace(cause);
+  if (line.length < 12) return null;
+  if (!collapseSpace(failure).includes(line)) return null;
+  return line;
+}
+
+export function parseHealOwner(
+  owner: string,
+  repoNames: readonly string[],
+): { repo: string; path: string } | null {
+  const trimmed = owner.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0) return null;
+  const repo = trimmed.slice(0, slash);
+  const path = trimmed.slice(slash + 1);
+  if (!path || path.startsWith("/") || path.split("/").some((part) => !part || part === "." || part === "..")) return null;
+  if (repo !== "runner" && !repoNames.includes(repo)) return null;
+  return { repo, path };
+}
+
+export function healChoice(text: string, failure: string, repoNames: readonly string[]): HealChoice | null {
   const record = readJsonRecord(text);
   const heal = record?.heal;
   if (heal === "wait" || heal === "login") return { heal };
   if (heal !== "edit" || !record) return null;
-  const approach = typeof record.approach === "string" ? record.approach.trim() : "";
-  if (!approach) return null;
-  return { heal: "edit", approach };
+  if (typeof record.cause !== "string" || typeof record.owner !== "string") return null;
+  const cause = quotedCause(record.cause, failure);
+  const parsed = parseHealOwner(record.owner, repoNames);
+  if (!cause || !parsed) return null;
+  return { heal: "edit", cause, owner: `${parsed.repo}/${parsed.path}` };
 }
 
-export function recordedApproach(
+export function recordedDiagnosis(
   markers: readonly { kind: string; body: string }[],
   key: string,
-): string | null {
-  let approach: string | null = null;
+): HealDiagnosis | null {
+  let diagnosis: HealDiagnosis | null = null;
   for (const marker of markers) {
     if (marker.kind !== "owner-heal") continue;
     const body = readJsonRecord(marker.body);
     if (!body || body.key !== key) continue;
-    if (typeof body.approach !== "string") {
-      approach = null;
-      continue;
-    }
-    const trimmed = body.approach.trim();
-    approach = trimmed || null;
+    const cause = typeof body.cause === "string" ? collapseSpace(body.cause) : "";
+    const owner = typeof body.owner === "string" ? body.owner.trim() : "";
+    diagnosis = cause && owner ? { cause, owner } : null;
   }
-  return approach;
+  return diagnosis;
 }
 
-export function repeatsRecordedApproach(previous: string | null, approach: string): boolean {
-  return sameHypothesis(previous, approach);
+export function differentFailureLine(stored: string, next: string): boolean {
+  if (sameHypothesis(stored, next)) return false;
+  const previous = collapseSpace(stored).toLowerCase();
+  const line = collapseSpace(next).toLowerCase();
+  if (!previous || !line) return false;
+  if (previous.includes(line) || line.includes(previous)) return false;
+  return true;
+}
+
+export function editCounts(prior: HealDiagnosis | null, next: HealDiagnosis, diff: OwnerChangeKind): boolean {
+  if (diff !== "changed") return false;
+  if (!prior) return true;
+  if (prior.owner.trim() === next.owner.trim() && !differentFailureLine(prior.cause, next.cause)) return false;
+  return differentFailureLine(prior.cause, next.cause) || prior.owner.trim() !== next.owner.trim();
+}
+
+export function isTestPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, "/");
+  const base = normalized.split("/").pop() ?? normalized;
+  if (
+    normalized.includes("/test/") || normalized.startsWith("test/")
+    || normalized.includes("/tests/") || normalized.startsWith("tests/")
+    || normalized.includes("/__tests__/") || normalized.startsWith("__tests__/")
+  ) return true;
+  if (normalized.endsWith(".test.ts") || normalized.endsWith(".spec.ts") || normalized.endsWith("_test.go")) return true;
+  return /^test_.*\.py$/.test(base);
+}
+
+function isCommentOrBlank(content: string): boolean {
+  const text = content.trim();
+  if (!text) return true;
+  return text.startsWith("//")
+    || text.startsWith("#")
+    || text.startsWith("/*")
+    || text.startsWith("*/")
+    || text.startsWith("*")
+    || text.startsWith("--");
+}
+
+function isDiffMeta(raw: string): boolean {
+  return raw.startsWith("diff --git ")
+    || raw.startsWith("index ")
+    || raw.startsWith("@@")
+    || raw.startsWith("--- a/")
+    || raw.startsWith("+++ b/")
+    || raw.startsWith("--- /dev/null")
+    || raw.startsWith("+++ /dev/null");
+}
+
+function changedDiffLines(patch: string): string[] {
+  const lines: string[] = [];
+  for (const raw of patch.split("\n")) {
+    if (isDiffMeta(raw)) continue;
+    if (raw.startsWith("+") || raw.startsWith("-")) lines.push(raw.slice(1));
+  }
+  return lines;
+}
+
+export function classifyOwnerDiff(input: {
+  path: string;
+  patch: string | null;
+  existedOnParent: boolean;
+  changedPaths: readonly string[];
+}): OwnerChangeKind {
+  if (isTestPath(input.path)) return "test-only";
+  const listed = input.changedPaths.includes(input.path);
+  const patch = input.patch ?? "";
+  const lines = changedDiffLines(patch);
+  if (!listed && lines.length === 0) {
+    if (input.changedPaths.length > 0 && input.changedPaths.every((item) => isTestPath(item))) return "test-only";
+    return "missing";
+  }
+  if (!input.existedOnParent) return "new-file";
+  if (lines.length > 0 && lines.every((line) => isCommentOrBlank(line))) return "comment-only";
+  return "changed";
 }
 
 /**
@@ -122,12 +233,14 @@ export function ownerHealPrompt(input: {
   tokenEnv?: string;
   issue?: string;
   releaseTags?: readonly string[];
-  previousApproach?: string | null;
+  previousCause?: string | null;
+  previousOwner?: string | null;
 }): string {
   const token = input.tokenEnv?.trim();
   const branch = input.issue?.trim() ? `engine-heal/${input.issue.trim()}` : "engine-heal/<ticket>";
   const bumped = engineHealBumpInstruction(input.releaseTags);
-  const previous = input.previousApproach?.trim() || "";
+  const previousCause = input.previousCause?.trim() || "";
+  const previousOwner = input.previousOwner?.trim() || "";
   const where = [
     "Edit the owner of the behavior that returned no.",
     "That owner may be the ticket branch, this checkout, a repo the command ships, or the package that executes this loop.",
@@ -144,13 +257,16 @@ export function ownerHealPrompt(input: {
   ].join(" ");
   const decide = [
     `End with one JSON object ${HEAL_DECISION_JSON}. One fence is accepted. Any other text is not a decision.`,
-    "edit names one non-empty approach and changes the owner above. Land that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main. A missing or blank approach is not a decision.",
-    "The approach is stored for that step. When the step returns no again, an edit has to name a different approach. The same approach does not run the check again, and the next page heals again.",
+    HEAL_EDIT_RULE,
+    "wait and login stay as they are, with no cause and no owner.",
+    "edit lands that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main.",
+    "A cause that is not a line from this failure, or an owner that is not one repo and path, is not a decision.",
+    "The same cause and the same owner do not run the check again, and the next page heals again.",
     "wait means the step is not broken. Do not edit. The step runs again.",
     "login means the login was rejected. Do not edit. The login is replaced and the step runs again.",
   ].join(" ");
-  const quoted = previous
-    ? `The previous approach was "${previous}". An edit has to name a different one.`
+  const quoted = previousCause && previousOwner
+    ? `The previous edit quoted "${previousCause}" in \`${previousOwner}\`.`
     : "";
   return [
     "A required step returned no. Fix that owner so this no cannot happen again. One heal decides. There is no list of failure phrases.",
