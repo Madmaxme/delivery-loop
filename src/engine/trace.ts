@@ -87,12 +87,48 @@ export function buildRunObservation(input: {
   };
 }
 
+export type ObjectPut = (input: { bucket: string; key: string; body: string }) => Promise<void>;
+
+/** Prefix the install's bucket policy allows the delivery role to write. */
+export const RECEIPT_KEY_PREFIX = "receipts";
+
+export function receiptObjectKey(observation: RunObservation): string {
+  const part = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, "_") || "unknown";
+  return `${RECEIPT_KEY_PREFIX}/${part(observation.ticket)}/${part(observation.phase)}/${part(observation.runId)}.json`;
+}
+
+async function putReceiptObject(input: { bucket: string; key: string; body: string }): Promise<void> {
+  const { PutObjectCommand, S3Client } = await import("@aws-sdk/client-s3");
+  const client = new S3Client({ region: process.env.AWS_REGION?.trim() || "us-east-1" });
+  await client.send(new PutObjectCommand({
+    Bucket: input.bucket,
+    Key: input.key,
+    Body: input.body,
+    ContentType: "application/json",
+  }));
+}
+
 export function traceSink(
   config: TraceConfig | undefined,
   env: Record<string, string | undefined>,
   fetchImpl: typeof fetch = fetch,
+  putObject: ObjectPut = putReceiptObject,
 ): TraceSink {
   if (!config || config.kind === "none") return noopTraceSink;
+  if (config.kind === "s3") {
+    const bucketEnv = config.bucketEnv;
+    return {
+      async record(observation) {
+        const bucket = env[bucketEnv]?.trim() ?? "";
+        if (!bucket) return;
+        await putObject({
+          bucket,
+          key: receiptObjectKey(observation),
+          body: JSON.stringify(observation),
+        });
+      },
+    };
+  }
   const urlEnv = config.urlEnv;
   return {
     async record(observation) {
