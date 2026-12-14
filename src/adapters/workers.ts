@@ -224,11 +224,15 @@ function statusOf(error: unknown): number | undefined {
 export function workerResultFromStatusBody(body: unknown): WorkerResult | null {
   const record = resultRecord(body);
   if (!record || typeof record.status !== "string") return null;
+  const vendor = typeof record.vendor === "string" ? record.vendor : undefined;
+  const vendorRunId = typeof record.vendorRunId === "string" ? record.vendorRunId : undefined;
   return {
     status: record.status as WorkerResult["status"],
     branch: typeof record.branch === "string" ? record.branch : undefined,
     head: typeof record.head === "string" ? record.head : undefined,
     branches: parseBranches(record.branches),
+    ...(vendor ? { vendor } : {}),
+    ...(vendorRunId ? { vendorRunId } : {}),
     text: typeof record.text === "string" ? record.text : "",
   };
 }
