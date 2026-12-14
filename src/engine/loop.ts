@@ -10,7 +10,7 @@ import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
 import { parseTypedStageOutcome, transientReason, transientWaitMs, type StageCommandResult } from "./step-outcome.ts";
-import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter } from "../adapters/types.js";
+import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerResult } from "../adapters/types.js";
 import { agentHome, holdStatus, repoByName, unblockingStates, workerKeyNames, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
 import {
   designRepairText,
@@ -92,6 +92,7 @@ import {
   type HealVerdict,
   type OwnerChangeKind,
 } from "./stall.js";
+import { buildRunObservation, recordTrace, traceSink, type RunObservation, type TraceSink } from "./trace.js";
 
 export type LoopDeps = {
   pack: ProjectPack;
@@ -128,7 +129,9 @@ export type LoopDeps = {
   /**
    * An explicit command may open the same owner edit; sweep otherwise uses
    */
-  ownerHeal?: (input: { prompt: string; repoUrl: string; baseRef: string }) => Promise<void | string>;
+  ownerHeal?: (input: { prompt: string; repoUrl: string; baseRef: string }) => Promise<void | string | WorkerResult>;
+  /** Override for tests. Default comes from `pack.trace` and drops the receipt when that is `none`. */
+  trace?: TraceSink;
   /**
    * Whether the named owner file changed on the landed commit.
    * Tests pass this. The default reads git and returns `missing` when it cannot.
@@ -799,10 +802,56 @@ function trunkTicketCommits(
   return rows;
 }
 
-async function finishWorker(worker: WorkerAdapter, runId: string) {
-  const joined = await worker.join(runId);
+function traceOf(deps: LoopDeps): TraceSink {
+  return deps.trace ?? traceSink(deps.pack.trace, process.env);
+}
+
+async function observeWorker(
+  deps: LoopDeps,
+  input: {
+    ticket: string;
+    phase: string;
+    runId: string;
+    result?: WorkerResult;
+    status?: "finished" | "failed";
+    heal?: RunObservation["heal"];
+  },
+): Promise<void> {
+  const status = input.result?.status === "finished" || input.result?.status === "failed"
+    ? input.result.status
+    : input.status;
+  if (status !== "finished" && status !== "failed") return;
+  await recordTrace(traceOf(deps), buildRunObservation({
+    install: agentHome(deps.pack).url,
+    ticket: input.ticket,
+    phase: input.phase,
+    runId: input.runId,
+    status,
+    result: input.result,
+    heal: input.heal,
+  }));
+}
+
+async function finishWorker(
+  deps: LoopDeps,
+  ticket: Ticket,
+  phase: string,
+  runId: string,
+  record: "always" | "failure",
+): Promise<WorkerResult> {
+  let joined: WorkerResult;
+  try {
+    joined = await deps.worker.join(runId);
+  } catch (error) {
+    await observeWorker(deps, { ticket: ticket.identifier, phase, runId, status: "failed" });
+    throw error;
+  }
   if (joined.status === "failed") {
+    await observeWorker(deps, { ticket: ticket.identifier, phase, runId, result: joined });
     throw new Error(joined.text || "worker failed");
+  }
+  if (record === "always") {
+    await observeWorker(deps, { ticket: ticket.identifier, phase, runId, result: joined });
   }
   return joined;
 }
@@ -932,6 +981,14 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
     const joined = await deps.worker.join(
       JSON.stringify({ agentId: lease.cursorRunId, runId: lease.cursorRunId, status: "running" }),
     );
+    if (joined.status === "finished" || joined.status === "failed") {
+      await observeWorker(deps, {
+        ticket: ticket.identifier,
+        phase: lease.cursorPhase ?? "ground",
+        runId: lease.cursorRunId,
+        result: joined,
+      });
+    }
     if (joined.status === "running") {
       return { identifier: ticket.identifier, outcome: "worker-running", detail: lease.cursorRunId };
     }
@@ -971,7 +1028,7 @@ async function runHeldTicket(
       baseRef: home.trunk,
     });
     await noteLiveRun(deps, ticket, "ground", started.runId);
-    ground = await finishWorker(deps.worker, started.runId);
+    ground = await finishWorker(deps, ticket, "ground", started.runId, "always");
     if (ground.status === "running") {
       return {
         identifier: ticket.identifier,
@@ -1232,7 +1289,7 @@ async function runHeldTicket(
         baseRef: home.trunk,
       });
       await noteLiveRun(deps, ticket, "build", started.runId);
-      built = await finishWorker(deps.worker, started.runId);
+      built = await finishWorker(deps, ticket, "build", started.runId, "always");
       if (built.status === "running") {
         return {
           identifier: ticket.identifier,
@@ -3395,27 +3452,79 @@ async function applyOwnerHeal(
   const eligibility = await checkEligibility(deps, ticket);
   if (eligibility.outcome !== "eligible") throw new EligibilityGateError(eligibility);
   let text = "";
+  let joined: WorkerResult | null = null;
+  let healRunId = "heal";
   if (deps.ownerHeal) {
-    text = (await deps.ownerHeal({ prompt, repoUrl: home.url, baseRef: home.trunk })) ?? "";
+    const produced = await deps.ownerHeal({ prompt, repoUrl: home.url, baseRef: home.trunk });
+    if (produced && typeof produced === "object" && typeof produced.text === "string" && typeof produced.status === "string") {
+      joined = produced;
+      text = produced.text;
+      const producedRunId = (produced as { runId?: unknown }).runId;
+      if (typeof producedRunId === "string" && producedRunId) healRunId = producedRunId;
+    } else {
+      text = typeof produced === "string" ? produced : "";
+    }
   } else {
     const started = await deps.worker.start({ prompt, repoUrl: home.url, baseRef: home.trunk });
+    healRunId = started.runId;
     await noteLiveRun(deps, ticket, "build", started.runId);
-    text = (await finishWorker(deps.worker, started.runId)).text;
+    joined = await finishWorker(deps, ticket, "heal", started.runId, "failure");
+    text = joined.text;
+  }
+  if (joined?.status === "failed") {
+    await observeWorker(deps, {
+      ticket: ticket.identifier,
+      phase: "heal",
+      runId: healRunId,
+      result: joined,
+    });
+    throw new Error(joined.text || "owner edit failed");
   }
   const choice = healChoice(text, reason, deps.pack.repos.map((repo) => repo.name));
+  let ownerChange: OwnerChangeKind | undefined;
   if (!choice) {
+    await observeWorker(deps, {
+      ticket: ticket.identifier,
+      phase: "heal",
+      runId: joined ? healRunId : "heal",
+      result: joined ?? undefined,
+      status: "finished",
+      heal: { key, choice: "unparsed", counted: false },
+    });
     stopHealPage(deps);
     return "unparsed";
   }
   if (choice.heal === "edit") {
-    const diff = deps.ownerChange
+    ownerChange = deps.ownerChange
       ? await deps.ownerChange({ owner: choice.owner, ticket: ticket.identifier })
       : defaultOwnerChange(deps, ticket, choice.owner);
-    if (!editCounts(prior, choice, diff)) {
+    if (!editCounts(prior, choice, ownerChange)) {
+      await observeWorker(deps, {
+        ticket: ticket.identifier,
+        phase: "heal",
+        runId: joined ? healRunId : "heal",
+        result: joined ?? undefined,
+        status: "finished",
+        heal: { key, choice: "unchanged", counted: false, cause: choice.cause, owner: choice.owner, ownerChange },
+      });
       stopHealPage(deps);
       return "unchanged";
     }
   }
+  const counted = choice.heal === "edit";
+  await observeWorker(deps, {
+    ticket: ticket.identifier,
+    phase: "heal",
+    runId: joined ? healRunId : "heal",
+    result: joined ?? undefined,
+    status: "finished",
+    heal: {
+      key,
+      choice: choice.heal,
+      counted,
+      ...(choice.heal === "edit" ? { cause: choice.cause, owner: choice.owner, ownerChange } : {}),
+    },
+  });
   const diagnosis: HealDiagnosis | null = choice.heal === "edit" ? { cause: choice.cause, owner: choice.owner } : prior;
   const recorded = await readDeliveryState(deps, ticket);
   await writeDeliveryState(deps, ticket, {
@@ -3620,7 +3729,7 @@ async function spendFix(
       repoUrl: home.url,
       baseRef: home.trunk,
     });
-    text = (await finishWorker(deps.worker, started.runId)).text;
+    text = (await finishWorker(deps, ticket, "fix", started.runId, "always")).text;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     const paused = pauseLand(

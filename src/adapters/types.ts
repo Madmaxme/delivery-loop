@@ -94,6 +94,10 @@ export type WorkerResult = {
   head?: string;
   /** Every repo the agent pushed. Land matches these to the work order. */
   branches?: { repoUrl: string; branch: string }[];
+  /** Worker-reported vendor, such as `cursor`. Absent when the status file omits it. */
+  vendor?: string;
+  /** Vendor run id, such as a Cursor `bc-` id. Absent when the status file omits it. */
+  vendorRunId?: string;
   text: string;
 };
 
