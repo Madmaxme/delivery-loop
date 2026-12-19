@@ -85,4 +85,4 @@ A ground, build, fix, or heal worker writes one receipt after it reaches `finish
 
 ## What a client adds
 
-The client keeps `delivery-loop.yaml`, the invariants file, and its prompt files. `delivery-loop init` and `delivery-loop update` refresh skills, the Cursor rule, and the runner workflow from a pinned tag. They leave the project file and the invariants file alone. An overlay may add a rule. It does not replace this skill or the conduct skill.
+The client keeps `delivery-loop.yaml`, the invariants file, and its prompt files. `delivery-loop init` and `delivery-loop update` refresh skills, the Cursor rule, and the runner workflow from a pinned tag. They leave the project file and the invariants file alone. An overlay names the generator, the boundary, the emitted contract, the generated client types, and the file that is the source of truth. It may add a product rule. It does not replace this skill or the conduct skill, and it does not restate the practice laws.
