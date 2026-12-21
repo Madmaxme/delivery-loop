@@ -29,6 +29,8 @@ export type DesignRepo = {
   checkName: string;
   /** Token file read into a repair prompt when the ticket has no Figma frame. */
   tokenFile: string;
+  /** Install catalog the design checker reads. */
+  catalog?: string;
 };
 
 /**
@@ -910,7 +912,8 @@ function loadDesign(design: DesignSpec | undefined, path: string): DesignSpec | 
     if (!name || !check || !checkName || !tokenFile) {
       throw new Error(`${path} design.repos entries need name, check, checkName, and tokenFile`);
     }
-    return { name, check, checkName, tokenFile };
+    const catalog = repo?.catalog?.trim();
+    return catalog ? { name, check, checkName, tokenFile, catalog } : { name, check, checkName, tokenFile };
   });
   return { figmaTokenEnv, repos };
 }

@@ -218,11 +218,39 @@ describe("aws session", () => {
     assert.equal(input.WebIdentityToken, "header.payload.sig");
   });
 
-  it("renews the session before a stage command copies it", () => {
-    const loop = readFileSync(new URL("./loop.ts", import.meta.url), "utf8");
-    const stage = loop.slice(loop.indexOf("async function runStageCommand"), loop.indexOf("async function blockTimedOutStage"));
-    assert.ok(stage.indexOf("await ensureAwsSession(process.env)") < stage.indexOf("commandEnvironment(deps.pack, true)"));
-    const main = readFileSync(new URL("../cli/main.ts", import.meta.url), "utf8");
-    assert.equal(main.split("await ensureAwsSession(process.env)").length - 1, 2);
+  it("renews an expired session and returns the new key", async () => {
+    resetAwsRoleMemory();
+    const env: NodeJS.ProcessEnv = {
+      AWS_ACCESS_KEY_ID: "ASIAOLD",
+      AWS_SECRET_ACCESS_KEY: "old-secret",
+      AWS_SESSION_TOKEN: "old-session",
+      AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/qws-gha-workspace",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.example/token",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "request-token",
+    };
+    const order: string[] = [];
+    await ensureAwsSession(env, {
+      readOidc: async () => {
+        order.push("oidc");
+        return "oidc-jwt";
+      },
+      run: (args) => {
+        if (args[1] === "get-caller-identity") {
+          order.push("probe");
+          throw expired;
+        }
+        order.push("assume");
+        return JSON.stringify({
+          Credentials: {
+            AccessKeyId: "ASIANEW",
+            SecretAccessKey: "new-secret",
+            SessionToken: "new-session",
+          },
+        });
+      },
+    });
+    assert.deepEqual(order, ["probe", "oidc", "assume"]);
+    assert.equal(env.AWS_ACCESS_KEY_ID, "ASIANEW");
+    resetAwsRoleMemory();
   });
 });
