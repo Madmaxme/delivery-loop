@@ -22,6 +22,7 @@ import {
   ticketFigmaUrls,
 } from "./design-gate.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
+import { parseFailureTraceText } from "../quality/failure-trace.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
 import {
@@ -4029,6 +4030,25 @@ async function commitLand(
   return paused;
 }
 
+function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
+  const dir = repoCheckoutDir(deps.cwd ?? process.cwd(), pr.repo, deps.pack);
+  const local = join(dir, "tools/quality/quality-failure-trace.json");
+  const downloaded = join(tmpdir(), "quality-failure-trace", pr.repo.name, `${pr.headSha}.json`);
+  const path = existsSync(local) ? local : existsSync(downloaded) ? downloaded : "";
+  if (!path) {
+    return "Quality failure trace is missing. Heal reads that trace and does not invent the reason from log prose.";
+  }
+  try {
+    const records = parseFailureTraceText(readFileSync(path, "utf8")).filter((record) => record.sha === pr.headSha);
+    if (records.length === 0) {
+      return `Quality failure trace has no record for ${pr.headSha}.`;
+    }
+    return `Quality failure trace:\n${JSON.stringify(records)}`;
+  } catch (error) {
+    return `Quality failure trace is unreadable: ${error instanceof Error ? error.message : "invalid"}`;
+  }
+}
+
 async function landPull(
   deps: LoopDeps,
   ticket: Ticket,
@@ -4050,12 +4070,13 @@ async function landPull(
       const qualityKey = retryKey("quality", current.repo.name, signature);
       if (await confirmFailedStep(deps, ticket, qualityKey, rechecked)) continue;
       const repair = await repairContext(deps, ticket, current);
+      const traceReason = readQualityFailureTrace(deps, current);
       const paused = await healNo(
         deps,
         ticket,
         current,
         qualityKey,
-        `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+        `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${traceReason}\n${quality.detail}${repair}`,
         sleep,
         tries,
       );
