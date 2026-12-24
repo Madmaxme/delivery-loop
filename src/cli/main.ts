@@ -864,6 +864,12 @@ if (isCli) {
     }
     const { emitClaims, writeClaimDocument } = await import("../quality/claim-emit.ts");
     const framePath = arg("--frame", argv);
+    const frameLocator = locator || arg("--source", argv) || "";
+    let frame: unknown = framePath ? JSON.parse(readFileSync(framePath, "utf8")) : undefined;
+    if (adapter === "frame" && frame === undefined && /figma\.com\//i.test(frameLocator)) {
+      const { fetchFigmaFrameJson } = await import("../quality/claim-adapters.ts");
+      frame = await fetchFigmaFrameJson(frameLocator, process.env.FIGMA_ACCESS_TOKEN ?? "");
+    }
     const document = emitClaims({
       adapter: adapter as "frame" | "text" | "packet" | "primitives",
       repo,
@@ -871,7 +877,7 @@ if (isCli) {
       locator: locator || arg("--source", argv) || arg("--catalog", argv) || repo,
       catalogPath: arg("--catalog", argv),
       sourcePath: arg("--source", argv),
-      frame: framePath ? JSON.parse(readFileSync(framePath, "utf8")) : undefined,
+      frame,
     });
     writeFileSync(out, writeClaimDocument(document));
     console.log(`claim-emit ${document.claims.length}`);
@@ -894,13 +900,23 @@ if (isCli) {
       const { emitClaims, emitDrift } = await import("../quality/claim-emit.ts");
       const { writeFailureTrace, failureTrace } = await import("../quality/failure-trace.ts");
       try {
+        const locator = arg("--locator", argv) ?? sourcePath ?? catalogPath ?? repo;
+        let frame: unknown;
+        if (sourceAdapter === "frame") {
+          if (sourcePath) frame = JSON.parse(readFileSync(sourcePath, "utf8"));
+          else if (/figma\.com\//i.test(locator)) {
+            const { fetchFigmaFrameJson } = await import("../quality/claim-adapters.ts");
+            frame = await fetchFigmaFrameJson(locator, process.env.FIGMA_ACCESS_TOKEN ?? "");
+          }
+        }
         const regenerated = emitClaims({
           adapter: sourceAdapter as "frame" | "text" | "packet" | "primitives",
           repo,
           route: arg("--route", argv) ?? "/",
-          locator: arg("--locator", argv) ?? sourcePath ?? catalogPath ?? repo,
+          locator,
           catalogPath,
-          sourcePath,
+          sourcePath: sourceAdapter === "frame" ? undefined : sourcePath,
+          frame,
         });
         if (emitDrift(claims, regenerated)) {
           const trace = [failureTrace("design-compare", sourceAdapter as "frame" | "text" | "packet" | "primitives", "contract-drift", "design-claims", "committed emit", "regenerated emit", sha, repo)];
@@ -925,12 +941,30 @@ if (isCli) {
   } else if (command === "quality-trace") {
     const file = arg("--file", argv);
     if (!file) {
-      console.error("Usage: delivery-loop quality-trace --file <file>");
+      console.error("Usage: delivery-loop quality-trace --file <file> [--empty] [--write --gate <gate> --adapter <adapter> --reason <code> --claim <claim> --expected <text> --actual <text> --sha <sha> --repo <repo>]");
       process.exit(1);
     }
-    const { parseFailureTraceText } = await import("../quality/failure-trace.ts");
-    const records = parseFailureTraceText(readFileSync(file, "utf8"));
-    console.log(JSON.stringify(records));
+    const { failureTrace, parseFailureTraceText, writeFailureTrace } = await import("../quality/failure-trace.ts");
+    if (argv.includes("--empty")) {
+      writeFileSync(file, writeFailureTrace([]));
+      console.log("[]");
+    } else if (argv.includes("--write")) {
+      const record = failureTrace(
+        arg("--gate", argv) as "openapi-drift",
+        arg("--adapter", argv) as "openapi-emit",
+        arg("--reason", argv) as "contract-drift",
+        arg("--claim", argv) ?? "",
+        arg("--expected", argv) ?? "",
+        arg("--actual", argv) ?? "",
+        arg("--sha", argv) ?? "",
+        arg("--repo", argv) ?? "",
+      );
+      writeFileSync(file, writeFailureTrace([record]));
+      console.log(JSON.stringify([record]));
+    } else {
+      const records = parseFailureTraceText(readFileSync(file, "utf8"));
+      console.log(JSON.stringify(records));
+    }
   } else if (command === "design-check") {
     const catalog = arg("--catalog", argv);
     const root = arg("--dir", argv) ?? process.cwd();

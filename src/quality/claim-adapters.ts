@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { inflateRawSync } from "node:zlib";
 
 import { readCatalog } from "../design/check.ts";
+import { parseFigmaTarget } from "../engine/design-gate.ts";
 import { readClaimDocument, type ClaimDocument, type DesignClaim } from "./claim-contract.ts";
 
 function revisionOf(text: string): string {
@@ -139,10 +141,27 @@ export function readZipEntries(bytes: Buffer): { name: string; bytes: Buffer }[]
     const name = bytes.subarray(offset + 30, offset + 30 + nameLength).toString("utf8");
     const start = offset + 30 + nameLength + extraLength;
     const payload = bytes.subarray(start, start + compressed);
-    if (method !== 0) throw new Error(`packet entry ${name} is compressed`);
-    if (!name.endsWith("/")) entries.push({ name, bytes: Buffer.from(payload) });
+    let body: Buffer;
+    if (method === 0) body = Buffer.from(payload);
+    else if (method === 8) body = inflateRawSync(payload);
+    else throw new Error(`packet entry ${name} uses an unsupported compression method`);
+    if (!name.endsWith("/")) entries.push({ name, bytes: body });
     offset = start + compressed;
   }
   if (entries.length === 0) throw new Error("packet zip is unreadable");
   return entries;
+}
+
+export async function fetchFigmaFrameJson(url: string, token: string, fetchImpl: typeof fetch = fetch): Promise<unknown> {
+  const target = parseFigmaTarget(url);
+  if (!target) throw new Error("frame locator is not a Figma URL");
+  if (!token.trim()) throw new Error("FIGMA_ACCESS_TOKEN is unset");
+  const path = target.nodeId
+    ? `/v1/files/${encodeURIComponent(target.fileKey)}/nodes?ids=${encodeURIComponent(target.nodeId)}`
+    : `/v1/files/${encodeURIComponent(target.fileKey)}`;
+  const response = await fetchImpl(`https://api.figma.com${path}`, {
+    headers: { "X-Figma-Token": token },
+  });
+  if (!response.ok) throw new Error(`figma read failed: ${response.status}`);
+  return response.json();
 }

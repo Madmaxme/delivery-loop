@@ -4,20 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
+import { deflateRawSync } from "node:zlib";
+
 import { emitPacketClaims, emitTextClaims, readZipEntries } from "./claim-adapters.ts";
 import { parseClaimDocumentText, writeClaimDocument } from "./claim-contract.ts";
 import { emitClaims, emitDrift } from "./claim-emit.ts";
 import { runDesignCompare } from "./design-compare.ts";
 import { parseFailureTraceText, writeFailureTrace } from "./failure-trace.ts";
 
-function storedZip(name: string, body: string): Buffer {
+function storedZip(name: string, body: string, method = 0): Buffer {
   const nameBytes = Buffer.from(name);
-  const data = Buffer.from(body);
+  const raw = Buffer.from(body);
+  const data = method === 8 ? deflateRawSync(raw) : raw;
   const header = Buffer.alloc(30);
   header.writeUInt32LE(0x04034b50, 0);
-  header.writeUInt16LE(0, 8);
+  header.writeUInt16LE(method, 8);
   header.writeUInt32LE(data.length, 18);
-  header.writeUInt32LE(data.length, 22);
+  header.writeUInt32LE(raw.length, 22);
   header.writeUInt16LE(nameBytes.length, 26);
   return Buffer.concat([header, nameBytes, data]);
 }
@@ -61,6 +64,13 @@ describe("claim adapters", () => {
     assert.equal(packet.source.kind, "packet");
     assert.equal(packet.claims[0]?.expected, "Book a wash");
     assert.equal(packet.claims[0]?.kind, text.claims[0]?.kind);
+    const deflated = emitPacketClaims({
+      repo: "customer-web",
+      route: "/book",
+      locator: "linear-zip",
+      entries: readZipEntries(storedZip("spec.txt", "copy: Book a wash\n", 8)),
+    });
+    assert.equal(deflated.claims[0]?.expected, "Book a wash");
   });
 });
 
