@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4044,13 +4044,18 @@ function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
       const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
       const failed = runs.find((run) => run.conclusion === "failure" && run.databaseId);
       if (failed?.databaseId) {
-        spawnSync("gh", ["run", "download", String(failed.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--name", "quality-failure-trace", "--dir", downloadedDir], { encoding: "utf8" });
+        spawnSync("gh", ["run", "download", String(failed.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", downloadedDir], { encoding: "utf8" });
       }
     } catch {
       // The missing-trace message below is the heal reason when the artifact cannot be read.
     }
   }
-  const path = existsSync(local) ? local : existsSync(downloaded) ? downloaded : "";
+  const downloadedTrace = existsSync(downloaded)
+    ? downloaded
+    : existsSync(downloadedDir)
+      ? readdirSync(downloadedDir, { recursive: true }).map((name) => join(downloadedDir, String(name))).find((name) => name.endsWith("quality-failure-trace.json")) ?? ""
+      : "";
+  const path = existsSync(local) ? local : downloadedTrace;
   if (!path) {
     return "Quality failure trace is missing. Heal reads that trace and does not invent the reason from log prose.";
   }
