@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,7 @@ import {
   ticketFigmaUrls,
 } from "./design-gate.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
+import { parseFailureTraceText } from "../quality/failure-trace.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
 import {
@@ -546,6 +547,7 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
   const lines = [
     "When a Figma frame is listed below, designSource is that URL. The runner stops when the field is missing.",
     "When no Figma frame is listed and a land repo is a UI repo, workOrder.validation includes that repo's UI check command. The runner reads the check on the pull request head and stops when it is missing or red.",
+    "Ground and build read the committed claim emit at tools/quality/design-claims.json. They do not parse a Figma node, a ticket spec, or a zip in a feature file. A wrong claim is fixed in the adapter or the design source, then the emit is regenerated.",
   ];
   if (repos.length > 0) {
     lines.push(repos.map((repo) => `${repo.name}: \`${repo.check}\` (check \`${repo.checkName}\`)`).join("\n"));
@@ -4029,6 +4031,45 @@ async function commitLand(
   return paused;
 }
 
+function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
+  const dir = repoCheckoutDir(deps.cwd ?? process.cwd(), pr.repo, deps.pack);
+  const local = join(dir, "tools/quality/quality-failure-trace.json");
+  const downloadedDir = join(tmpdir(), "quality-failure-trace", pr.repo.name, pr.headSha);
+  const downloaded = join(downloadedDir, "quality-failure-trace.json");
+  if (!existsSync(local) && !existsSync(downloaded)) {
+    try {
+      const repo = githubRepoFromUrl(pr.repo.url);
+      mkdirSync(downloadedDir, { recursive: true });
+      const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", "quality", "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
+      const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
+      const failed = runs.find((run) => run.conclusion === "failure" && run.databaseId);
+      if (failed?.databaseId) {
+        spawnSync("gh", ["run", "download", String(failed.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", downloadedDir], { encoding: "utf8" });
+      }
+    } catch {
+      // The missing-trace message below is the heal reason when the artifact cannot be read.
+    }
+  }
+  const downloadedTrace = existsSync(downloaded)
+    ? downloaded
+    : existsSync(downloadedDir)
+      ? readdirSync(downloadedDir, { recursive: true }).map((name) => join(downloadedDir, String(name))).find((name) => name.endsWith("quality-failure-trace.json")) ?? ""
+      : "";
+  const path = existsSync(local) ? local : downloadedTrace;
+  if (!path) {
+    return "Quality failure trace is missing. Heal reads that trace and does not invent the reason from log prose.";
+  }
+  try {
+    const records = parseFailureTraceText(readFileSync(path, "utf8")).filter((record) => record.sha === pr.headSha);
+    if (records.length === 0) {
+      return `Quality failure trace has no record for ${pr.headSha}.`;
+    }
+    return `Quality failure trace:\n${JSON.stringify(records)}`;
+  } catch (error) {
+    return `Quality failure trace is unreadable: ${error instanceof Error ? error.message : "invalid"}`;
+  }
+}
+
 async function landPull(
   deps: LoopDeps,
   ticket: Ticket,
@@ -4050,12 +4091,13 @@ async function landPull(
       const qualityKey = retryKey("quality", current.repo.name, signature);
       if (await confirmFailedStep(deps, ticket, qualityKey, rechecked)) continue;
       const repair = await repairContext(deps, ticket, current);
+      const traceReason = readQualityFailureTrace(deps, current);
       const paused = await healNo(
         deps,
         ticket,
         current,
         qualityKey,
-        `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+        `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${traceReason}\n${quality.detail}${repair}`,
         sleep,
         tries,
       );
