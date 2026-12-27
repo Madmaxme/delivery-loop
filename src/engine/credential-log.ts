@@ -178,6 +178,59 @@ export function noteMint(input: {
 /** Runs once after HTTP 401. True means the next attempt must send a new credential. */
 export type CredentialReacquire = () => boolean | Promise<boolean>;
 
+/** Wait budget for a vendor throttle. The same call is retried. A second credential slot is not used. */
+export type CredentialWait = {
+  sleep?: (ms: number) => Promise<void>;
+  maxAttempts?: number;
+  maxWaitMs?: number;
+  nowMs?: () => number;
+};
+
+export const DEFAULT_VENDOR_WAIT_ATTEMPTS = 3;
+export const DEFAULT_VENDOR_WAIT_MS = 60_000;
+
+const RATE_LIMIT_BODY =
+  /rate limit exceeded|rate_limit_exceeded|secondary rate limit|too many requests/i;
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Retry-After is seconds or an HTTP date. A missing or unreadable value is null. */
+export function retryAfterMs(header: string | null, nowMs = Date.now()): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) return Math.max(0, Math.ceil(Number(trimmed) * 1000));
+  const when = Date.parse(trimmed);
+  if (!Number.isFinite(when)) return null;
+  return Math.max(0, when - nowMs);
+}
+
+export function vendorWaitBody(text: string): boolean {
+  return RATE_LIMIT_BODY.test(text);
+}
+
+/**
+ * A vendor wait is HTTP 429, a Retry-After header, or a body that means the same thing.
+ * HTTP 401 stays a credential refresh. HTTP 403 and 404 stay access failures unless the body is a wait.
+ */
+export async function isVendorWait(response: Response, nowMs = Date.now()): Promise<boolean> {
+  if (response.status === 429) return true;
+  if (response.ok) return false;
+  const retry = retryAfterMs(response.headers.get("retry-after"), nowMs);
+  if (retry !== null) return true;
+  try {
+    return vendorWaitBody(await response.clone().text());
+  } catch {
+    return false;
+  }
+}
+
+function backoffMs(attempt: number): number {
+  return 1000 * 2 ** Math.max(0, attempt - 1);
+}
+
 /**
  * One authenticated call.
  *
@@ -188,6 +241,8 @@ export type CredentialReacquire = () => boolean | Promise<boolean>;
  * The request closure must read the credential when it runs. A second 401
  * is returned. HTTP 403 is a scope or permission denial, not a new
  * credential, and is not retried. A static secret passes no `reacquire`.
+ * A vendor wait retries this same call until the read succeeds or the wait
+ * budget is spent. The spent budget returns the wait response.
  */
 export async function credentialFetch(
   slot: string,
@@ -196,6 +251,7 @@ export async function credentialFetch(
   note: CredentialNoteFn = noteCredential,
   detailOf?: (response: Response) => Promise<string | undefined>,
   reacquire?: CredentialReacquire,
+  wait?: CredentialWait,
 ): Promise<Response> {
   const once = async (refresh: boolean): Promise<Response> => {
     let response: Response;
@@ -216,10 +272,28 @@ export async function credentialFetch(
     note({ slot, endpoint, status: response.status, detail, ...(refresh ? { refresh: true } : {}) });
     return response;
   };
-  const response = await once(false);
-  if (response.status !== 401 || !reacquire) return response;
-  if (!(await reacquire())) return response;
-  return once(true);
+  const authenticated = async (): Promise<Response> => {
+    const response = await once(false);
+    if (response.status !== 401 || !reacquire) return response;
+    if (!(await reacquire())) return response;
+    return once(true);
+  };
+  const sleep = wait?.sleep ?? defaultSleep;
+  const maxAttempts = wait?.maxAttempts ?? DEFAULT_VENDOR_WAIT_ATTEMPTS;
+  const maxWaitMs = wait?.maxWaitMs ?? DEFAULT_VENDOR_WAIT_MS;
+  const nowMs = wait?.nowMs ?? Date.now;
+  let waited = 0;
+  let attempt = 0;
+  for (;;) {
+    const response = await authenticated();
+    if (!(await isVendorWait(response, nowMs()))) return response;
+    attempt += 1;
+    if (attempt >= maxAttempts || waited >= maxWaitMs) return response;
+    const asked = retryAfterMs(response.headers.get("retry-after"), nowMs());
+    const delay = Math.min(asked ?? backoffMs(attempt), Math.max(0, maxWaitMs - waited));
+    if (delay > 0) await sleep(delay);
+    waited += delay;
+  }
 }
 
 /** Isolated recorder for tests. It does not write to the process log. */

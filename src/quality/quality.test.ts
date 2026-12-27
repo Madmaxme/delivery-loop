@@ -6,7 +6,7 @@ import { describe, it } from "node:test";
 
 import { deflateRawSync } from "node:zlib";
 
-import { emitPacketClaims, emitTextClaims, readZipEntries } from "./claim-adapters.ts";
+import { emitFrameClaims, emitImageClaims, emitPacketClaims, emitTextClaims, emitTicketClaims, isExampleClaimValue, readZipEntries } from "./claim-adapters.ts";
 import { parseClaimDocumentText, writeClaimDocument } from "./claim-contract.ts";
 import { emitClaims, emitDrift } from "./claim-emit.ts";
 import { runDesignCompare } from "./design-compare.ts";
@@ -71,6 +71,38 @@ describe("claim adapters", () => {
       entries: readZipEntries(storedZip("spec.txt", "copy: Book a wash\n", 8)),
     });
     assert.equal(deflated.claims[0]?.expected, "Book a wash");
+    const image = emitImageClaims({
+      repo: "operator-app",
+      route: "/billing",
+      locator: "https://uploads.linear.app/quickwash/billing.png",
+    });
+    assert.equal(image.source.kind, "image");
+    assert.equal(image.claims[0]?.kind, "presence");
+    assert.equal(isExampleClaimValue("$50.00"), true);
+    assert.equal(isExampleClaimValue("Billing"), false);
+    const frame = emitFrameClaims({
+      repo: "operator-app",
+      route: "/billing",
+      locator: "https://www.figma.com/design/FILE/Billing?node-id=1-2",
+      frame: { children: [{ characters: "Billing" }, { characters: "$50.00" }, { characters: "2026-12-01" }] },
+    });
+    assert.deepEqual(frame.claims.map((claim) => claim.expected), ["Billing"]);
+  });
+
+  it("emits ticket claims from an image and from unstructured ticket text", async () => {
+    const image = await emitTicketClaims({
+      repo: "operator-app",
+      route: "/billing",
+      sources: [{ kind: "image", locator: "https://uploads.linear.app/quickwash/billing.png" }],
+    });
+    assert.equal(image.source.kind, "image");
+    assert.equal(image.claims[0]?.kind, "presence");
+    const text = await emitTicketClaims({
+      repo: "operator-app",
+      route: "/billing",
+      sources: [{ kind: "text", locator: "QUI-1", text: "Match the billing screen." }],
+    });
+    assert.equal(text.claims[0]?.expected, "screen matches ticket spec");
   });
 });
 

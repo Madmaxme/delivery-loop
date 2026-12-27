@@ -350,7 +350,12 @@ export function linearTracker(opts: {
     const attachments: TicketAttachment[] = (issue.attachments?.nodes ?? []).flatMap((attachment, index) => {
       if (!attachment.url) return [];
       const filename = (attachment.title ?? "").trim() || attachment.url.split("/").pop() || `attachment-${index + 1}`;
-      const mimeType = filename.toLowerCase().endsWith(".zip") ? "application/zip" : "application/octet-stream";
+      const lower = filename.toLowerCase();
+      const mimeType = lower.endsWith(".zip")
+        ? "application/zip"
+        : /\.(png|jpe?g|webp|gif)$/.test(lower) || /uploads\.linear\.app\//i.test(attachment.url)
+          ? "image/*"
+          : "application/octet-stream";
       return [{ id: attachment.url, filename, mimeType, sourceUrl: attachment.url }];
     });
     const fieldValues: Record<string, JsonValue> = {};

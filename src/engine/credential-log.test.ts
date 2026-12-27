@@ -12,6 +12,8 @@ import {
   credentialLogText,
   formatCredentialLine,
   githubEndpointClass,
+  isVendorWait,
+  retryAfterMs,
 } from "./credential-log.ts";
 
 const MINT = "dummy-secret-mint-token";
@@ -292,5 +294,72 @@ describe("credential log", () => {
     await assert.rejects(() => stuck.listIntake(), /Linear failed: 401/);
     assert.equal(attempts, 2);
     assert.equal(again.length, 2);
+  });
+
+  it("retries a vendor wait on the same call and honors Retry-After", async () => {
+    const waits: number[] = [];
+    let calls = 0;
+    const recovered = await credentialFetch(
+      "figma",
+      "figma",
+      async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response("Rate limit exceeded", {
+            status: 429,
+            headers: { "Retry-After": "2" },
+          });
+        }
+        return new Response("ok", { status: 200 });
+      },
+      () => undefined,
+      undefined,
+      undefined,
+      { sleep: async (ms) => { waits.push(ms); }, maxAttempts: 3, maxWaitMs: 60_000 },
+    );
+    assert.equal(recovered.status, 200);
+    assert.equal(calls, 2);
+    assert.deepEqual(waits, [2000]);
+    assert.equal(retryAfterMs("2", 0), 2000);
+    assert.equal(await isVendorWait(new Response("no", { status: 403 })), false);
+    assert.equal(
+      await isVendorWait(new Response(JSON.stringify({ message: "API rate limit exceeded" }), { status: 403 })),
+      true,
+    );
+  });
+
+  it("returns the wait response when the budget is spent and does not treat 403 as a wait", async () => {
+    let calls = 0;
+    const spent = await credentialFetch(
+      "linear",
+      "linear-graphql",
+      async () => {
+        calls += 1;
+        return new Response("rate_limit_exceeded", { status: 429 });
+      },
+      () => undefined,
+      undefined,
+      () => {
+        throw new Error("a wait is not a new credential");
+      },
+      { sleep: async () => undefined, maxAttempts: 3, maxWaitMs: 60_000 },
+    );
+    assert.equal(spent.status, 429);
+    assert.equal(calls, 3);
+    let forbidden = 0;
+    const denied = await credentialFetch(
+      "figma",
+      "figma",
+      async () => {
+        forbidden += 1;
+        return new Response("forbidden", { status: 403 });
+      },
+      () => undefined,
+      undefined,
+      undefined,
+      { sleep: async () => { throw new Error("403 is not a wait"); } },
+    );
+    assert.equal(denied.status, 403);
+    assert.equal(forbidden, 1);
   });
 });

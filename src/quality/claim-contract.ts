@@ -1,5 +1,5 @@
 export const CLAIM_KINDS = ["copy", "token", "primitive", "layout", "presence"] as const;
-export const CLAIM_SOURCE_KINDS = ["frame", "text", "packet", "primitives"] as const;
+export const CLAIM_SOURCE_KINDS = ["frame", "text", "packet", "primitives", "image"] as const;
 
 export type ClaimKind = (typeof CLAIM_KINDS)[number];
 export type ClaimSourceKind = (typeof CLAIM_SOURCE_KINDS)[number];

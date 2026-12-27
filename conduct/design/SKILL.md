@@ -24,7 +24,7 @@ The catalog is install data. The checker is this package.
 
 ## Which source to use
 
-A provided design is the source for every place it covers. Follow that design for those places. The tool that holds the design does not matter.
+A provided design is the source for every place it covers. Follow that design for those places. The tool that holds the design does not matter. That source is the claim the proof agent must see on the changed screen. A Figma frame, a tracker image, a zip packet, and ticket text when that text is the spec are the same kind of source.
 
 Where no design is provided, or the provided design does not cover the place being changed, the install's primitives are the source. Compose the token file and the catalog. Do not invent a second visual language for that place.
 

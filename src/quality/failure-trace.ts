@@ -17,6 +17,7 @@ export const FAILURE_ADAPTERS = [
   "text",
   "packet",
   "primitives",
+  "image",
 ] as const;
 
 export const FAILURE_REASON_CODES = [

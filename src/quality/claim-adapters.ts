@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { inflateRawSync } from "node:zlib";
 
 import { readCatalog } from "../design/check.ts";
-import { parseFigmaTarget } from "../engine/design-gate.ts";
+import { credentialFetch } from "../engine/credential-log.ts";
+import { parseFigmaTarget, type TicketDesignSource } from "../engine/design-gate.ts";
 import { readClaimDocument, type ClaimDocument, type DesignClaim } from "./claim-contract.ts";
 
 function revisionOf(text: string): string {
@@ -73,8 +74,18 @@ export function emitFrameClaims(input: {
   frame: unknown;
 }): ClaimDocument {
   const texts = collectFrameText(input.frame);
-  if (texts.length === 0) throw new Error("frame has no text claims");
   const revision = revisionOf(JSON.stringify(input.frame));
+  if (texts.length === 0) {
+    return readClaimDocument({
+      source: { kind: "frame", locator: input.locator, revision },
+      claims: [{
+        id: claimId(input.repo, input.route, "presence", "frame"),
+        place: { repo: input.repo, route: input.route },
+        kind: "presence",
+        expected: "screen matches provided frame",
+      }],
+    });
+  }
   return readClaimDocument({
     source: { kind: "frame", locator: input.locator, revision },
     claims: texts.map((expected, index) => ({
@@ -86,6 +97,15 @@ export function emitFrameClaims(input: {
   });
 }
 
+/** A mockup amount or sample date is an example. Labels and required copy stay. */
+export function isExampleClaimValue(text: string): boolean {
+  const value = text.trim();
+  if (/^\$?\d{1,3}(?:,\d{3})*(?:\.\d{2})?$/.test(value)) return true;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return true;
+  if (/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?$/i.test(value)) return true;
+  return false;
+}
+
 function collectFrameText(value: unknown, acc: string[] = []): string[] {
   if (!value || typeof value !== "object") return acc;
   if (Array.isArray(value)) {
@@ -93,9 +113,28 @@ function collectFrameText(value: unknown, acc: string[] = []): string[] {
     return acc;
   }
   const record = value as Record<string, unknown>;
-  if (typeof record.characters === "string" && record.characters.trim()) acc.push(record.characters.trim());
+  if (typeof record.characters === "string" && record.characters.trim()) {
+    const text = record.characters.trim();
+    if (!isExampleClaimValue(text)) acc.push(text);
+  }
   for (const child of Object.values(record)) collectFrameText(child, acc);
   return acc;
+}
+
+export function emitImageClaims(input: {
+  repo: string;
+  route: string;
+  locator: string;
+}): ClaimDocument {
+  return readClaimDocument({
+    source: { kind: "image", locator: input.locator, revision: revisionOf(input.locator) },
+    claims: [{
+      id: claimId(input.repo, input.route, "presence", "attached-design"),
+      place: { repo: input.repo, route: input.route },
+      kind: "presence",
+      expected: "screen matches attached design",
+    }],
+  });
 }
 
 export function emitPacketClaims(input: {
@@ -159,9 +198,88 @@ export async function fetchFigmaFrameJson(url: string, token: string, fetchImpl:
   const path = target.nodeId
     ? `/v1/files/${encodeURIComponent(target.fileKey)}/nodes?ids=${encodeURIComponent(target.nodeId)}`
     : `/v1/files/${encodeURIComponent(target.fileKey)}`;
-  const response = await fetchImpl(`https://api.figma.com${path}`, {
-    headers: { "X-Figma-Token": token },
-  });
+  const response = await credentialFetch(
+    "figma",
+    "figma",
+    () =>
+      fetchImpl(`https://api.figma.com${path}`, {
+        headers: { "X-Figma-Token": token },
+      }),
+  );
   if (!response.ok) throw new Error(`figma read failed: ${response.status}`);
   return response.json();
+}
+
+export async function emitTicketClaims(input: {
+  repo: string;
+  route: string;
+  sources: TicketDesignSource[];
+  figmaToken?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<ClaimDocument> {
+  if (input.sources.length === 0) throw new Error("ticket has no design source");
+  const claims: DesignClaim[] = [];
+  const locators: string[] = [];
+  let kind: ClaimDocument["source"]["kind"] = "text";
+  for (const source of input.sources) {
+    locators.push(source.locator);
+    if (source.kind === "frame") {
+      kind = "frame";
+      const frame = await fetchFigmaFrameJson(source.locator, input.figmaToken ?? "", input.fetchImpl ?? fetch);
+      const emitted = emitFrameClaims({
+        repo: input.repo,
+        route: input.route,
+        locator: source.locator,
+        frame,
+      });
+      claims.push(...emitted.claims);
+      continue;
+    }
+    if (source.kind === "image") {
+      if (kind === "text") kind = "image";
+      claims.push(...emitImageClaims({ repo: input.repo, route: input.route, locator: source.locator }).claims);
+      continue;
+    }
+    if (source.kind === "packet") {
+      kind = "packet";
+      const response = await credentialFetch("linear", "linear-graphql", () => (input.fetchImpl ?? fetch)(source.locator));
+      if (!response.ok) throw new Error(`packet read failed: ${response.status}`);
+      const emitted = emitPacketClaims({
+        repo: input.repo,
+        route: input.route,
+        locator: source.locator,
+        entries: readZipEntries(Buffer.from(await response.arrayBuffer())),
+      });
+      claims.push(...emitted.claims);
+      continue;
+    }
+    const structured = source.text.split(/\r?\n/).some((line) => /^(copy|token|primitive|layout|presence)\s*:/.test(line.trim()));
+    if (structured) {
+      const emitted = emitTextClaims({
+        repo: input.repo,
+        route: input.route,
+        locator: source.locator,
+        text: source.text,
+      });
+      claims.push(...emitted.claims);
+    } else {
+      claims.push({
+        id: claimId(input.repo, input.route, "presence", "ticket-spec"),
+        place: { repo: input.repo, route: input.route },
+        kind: "presence",
+        expected: "screen matches ticket spec",
+      });
+    }
+  }
+  const unique: DesignClaim[] = [];
+  const ids = new Set<string>();
+  for (const claim of claims) {
+    if (ids.has(claim.id)) continue;
+    ids.add(claim.id);
+    unique.push(claim);
+  }
+  return readClaimDocument({
+    source: { kind, locator: locators.join(" "), revision: revisionOf(JSON.stringify(unique)) },
+    claims: unique,
+  });
 }

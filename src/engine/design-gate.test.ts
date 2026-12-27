@@ -8,7 +8,7 @@ import { githubForge } from "../adapters/forge-github.ts";
 import { linearTracker } from "../adapters/trackers.ts";
 import type { DeliveryState, ForgeAdapter, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
 import type { ProjectPack } from "../schema/pack.ts";
-import { figmaUrlsFromText, interpretDesignChecks, parseFigmaTarget, readFigmaFrame } from "./design-gate.ts";
+import { figmaReadStop, figmaUrlsFromText, interpretDesignChecks, parseFigmaTarget, readFigmaFrame, ticketDesignSources } from "./design-gate.ts";
 import { retryKey } from "./retry.ts";
 import { runTicket } from "./loop.ts";
 import { handoffText } from "./packet.ts";
@@ -150,7 +150,22 @@ function harness(text: string) {
     },
     async dispatch() {},
     async designCheck() {
-      return { state: "success", detail: "ui-primitives success", headSha: "abc" };
+      return { state: "success", detail: "ui-primitives success", headSha: HEAD };
+    },
+    async readTextFile(input) {
+      if (input.path !== "tools/quality/ticket-claims.json") return { status: 404, text: "" };
+      return {
+        status: 200,
+        text: JSON.stringify({
+          source: { kind: "text", locator: "QUI-1", revision: "abc123" },
+          claims: [{
+            id: "admin-web:/:presence:ticket-spec",
+            place: { repo: "admin-web", route: "/" },
+            kind: "presence",
+            expected: "screen matches ticket spec",
+          }],
+        }),
+      };
     },
   };
   return {
@@ -380,6 +395,49 @@ describe("design gate", () => {
     assert.match(env.comments.join("\n"), /figma read failed: 404 Not found/);
     assert.match(env.comments.join("\n"), /Share the file with the account that owns FIGMA_ACCESS_TOKEN/);
     assert.equal(env.starts(), 0);
+  });
+
+  it("keeps a Figma 429 in the loop after the wait budget", async () => {
+    const env = harness(order({ designSource: FRAME }));
+    env.deps.figmaToken = "fixture-token";
+    env.deps.figmaFetch = async () => new Response("Rate limit exceeded", { status: 429, headers: { "Retry-After": "0" } });
+    const result = await runTicket(env.deps, ticket({ body: `Use ${FRAME}` }));
+    assert.equal(result.outcome, "trunk-waiting");
+    assert.equal(result.detail, "vendor-wait");
+    assert.match(env.comments.join("\n"), /figma read failed: 429/);
+    assert.match(env.comments.join("\n"), /stays in the loop/);
+    assert.equal(/rejected/.test(env.comments.join("\n")), false);
+    assert.equal(env.starts(), 0);
+    assert.equal(figmaReadStop("figma read failed: 429 Rate limit exceeded", "FIGMA_ACCESS_TOKEN")?.outcome, "trunk-waiting");
+  });
+
+  it("does not merge a UI ticket whose design claims are missing", async () => {
+    const env = harness(order({ validation: [UI_CHECK] }));
+    env.deps.forge.designCheck = async () => ({ state: "success", detail: "ui-primitives success", headSha: HEAD });
+    env.deps.forge.readTextFile = async () => ({ status: 404, text: "" });
+    const healPrompts: string[] = [];
+    env.deps.ownerHeal = async (input) => {
+      healPrompts.push(input.prompt);
+      return '{"heal":"wait"}';
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(env.merged(), false);
+    assert.notEqual(result.outcome, "landed");
+    assert.match(healPrompts.join("\n"), /ticket-claims\.json/);
+  });
+
+  it("collects Linear image attachments as design sources", () => {
+    const sources = ticketDesignSources(ticket({
+      body: "Match the attached billing screen.",
+      attachments: [{
+        id: "img",
+        filename: "billing.png",
+        mimeType: "image/png",
+        sourceUrl: "https://uploads.linear.app/quickwash/billing.png",
+      }],
+    }));
+    assert.equal(sources[0]?.kind, "image");
+    assert.equal(sources[0]?.locator, "https://uploads.linear.app/quickwash/billing.png");
   });
 
   it("reports a Figma 400 as a rejected request and keeps the API reason", async () => {
