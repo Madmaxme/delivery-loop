@@ -82,7 +82,7 @@ The cursor worker launches with the env var named by `workerKeys.primary`, then 
 
 A capacity or balance refusal on the primary slot retries that launch once on the fallback slot.
 An authentication failure stops on the slot that returned it.
-A rate limit stops on the slot that returned it.
+A rate limit retries the same slot. It does not use the fallback slot.
 A network failure stops on the slot that returned it.
 A refusal from both slots fails the launch and reports that both slots are out of capacity.
 An empty fallback variable leaves that launch on the primary slot.

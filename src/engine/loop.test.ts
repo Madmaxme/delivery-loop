@@ -632,6 +632,21 @@ describe("loop", () => {
       moved
         ? { state: "clean", headSha: "def" }
         : { state: "conflict", headSha: "abc" };
+    env.deps.forge.readTextFile = async (input) => {
+      if (input.path !== "tools/quality/ticket-claims.json") return { status: 404, text: "" };
+      return {
+        status: 200,
+        text: JSON.stringify({
+          source: { kind: "text", locator: "API-1", revision: "abc123" },
+          claims: [{
+            id: "api:/:presence:ticket-spec",
+            place: { repo: "api", route: "/" },
+            kind: "presence",
+            expected: "screen matches ticket spec",
+          }],
+        }),
+      };
+    };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.merged(), true);

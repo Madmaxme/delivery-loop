@@ -858,8 +858,8 @@ if (isCli) {
     const route = arg("--route", argv) ?? "/";
     const locator = arg("--locator", argv) ?? "";
     const out = arg("--out", argv);
-    if (!adapter || !repo || !out || !["frame", "text", "packet", "primitives"].includes(adapter)) {
-      console.error("Usage: delivery-loop claim-emit --adapter frame|text|packet|primitives --repo <repo> --out <file> [--route <route>] [--locator <id>] [--catalog <file>] [--source <file>] [--frame <file>]");
+    if (!adapter || !repo || !out || !["frame", "text", "packet", "primitives", "image"].includes(adapter)) {
+      console.error("Usage: delivery-loop claim-emit --adapter frame|text|packet|primitives|image --repo <repo> --out <file> [--route <route>] [--locator <id>] [--catalog <file>] [--source <file>] [--frame <file>]");
       process.exit(1);
     }
     const { emitClaims, writeClaimDocument } = await import("../quality/claim-emit.ts");
@@ -871,7 +871,7 @@ if (isCli) {
       frame = await fetchFigmaFrameJson(frameLocator, process.env.FIGMA_ACCESS_TOKEN ?? "");
     }
     const document = emitClaims({
-      adapter: adapter as "frame" | "text" | "packet" | "primitives",
+      adapter: adapter as "frame" | "text" | "packet" | "primitives" | "image",
       repo,
       route,
       locator: locator || arg("--source", argv) || arg("--catalog", argv) || repo,
@@ -881,6 +881,27 @@ if (isCli) {
     });
     writeFileSync(out, writeClaimDocument(document));
     console.log(`claim-emit ${document.claims.length}`);
+  } else if (command === "ticket-claims") {
+    const ticketPath = arg("--ticket", argv);
+    const repo = arg("--repo", argv);
+    const route = arg("--route", argv) ?? "/";
+    const out = arg("--out", argv);
+    if (!ticketPath || !repo || !out) {
+      console.error("Usage: delivery-loop ticket-claims --ticket <file> --repo <repo> --out <file> [--route <route>]");
+      process.exit(1);
+    }
+    const { ticketDesignSources } = await import("../engine/design-gate.ts");
+    const { emitTicketClaims } = await import("../quality/claim-adapters.ts");
+    const { writeClaimDocument } = await import("../quality/claim-emit.ts");
+    const ticket = JSON.parse(readFileSync(ticketPath, "utf8")) as import("../adapters/types.ts").Ticket;
+    const document = await emitTicketClaims({
+      repo,
+      route,
+      sources: ticketDesignSources(ticket),
+      figmaToken: process.env.FIGMA_ACCESS_TOKEN ?? "",
+    });
+    writeFileSync(out, writeClaimDocument(document));
+    console.log(`ticket-claims ${document.claims.length}`);
   } else if (command === "design-compare") {
     const repo = arg("--repo", argv);
     const sha = arg("--sha", argv);
@@ -896,7 +917,7 @@ if (isCli) {
     const sourceAdapter = arg("--adapter", argv);
     const sourcePath = arg("--source", argv);
     const catalogPath = arg("--catalog", argv);
-    if (sourceAdapter && ["frame", "text", "packet", "primitives"].includes(sourceAdapter)) {
+    if (sourceAdapter && ["frame", "text", "packet", "primitives", "image"].includes(sourceAdapter)) {
       const { emitClaims, emitDrift } = await import("../quality/claim-emit.ts");
       const { writeFailureTrace, failureTrace } = await import("../quality/failure-trace.ts");
       try {
@@ -910,7 +931,7 @@ if (isCli) {
           }
         }
         const regenerated = emitClaims({
-          adapter: sourceAdapter as "frame" | "text" | "packet" | "primitives",
+          adapter: sourceAdapter as "frame" | "text" | "packet" | "primitives" | "image",
           repo,
           route: arg("--route", argv) ?? "/",
           locator,
@@ -919,13 +940,13 @@ if (isCli) {
           frame,
         });
         if (emitDrift(claims, regenerated)) {
-          const trace = [failureTrace("design-compare", sourceAdapter as "frame" | "text" | "packet" | "primitives", "contract-drift", "design-claims", "committed emit", "regenerated emit", sha, repo)];
+          const trace = [failureTrace("design-compare", sourceAdapter as "frame" | "text" | "packet" | "primitives" | "image", "contract-drift", "design-claims", "committed emit", "regenerated emit", sha, repo)];
           writeFileSync(traceOut, writeFailureTrace(trace));
           console.error("contract-drift design-claims");
           process.exit(1);
         }
       } catch (error) {
-        const trace = [failureTrace("design-compare", sourceAdapter as "frame" | "text" | "packet" | "primitives", "source-unreadable", "design-claims", "claim source", error instanceof Error ? error.message : "unreadable", sha, repo)];
+        const trace = [failureTrace("design-compare", sourceAdapter as "frame" | "text" | "packet" | "primitives" | "image", "source-unreadable", "design-claims", "claim source", error instanceof Error ? error.message : "unreadable", sha, repo)];
         writeFileSync(traceOut, writeFailureTrace(trace));
         console.error(error instanceof Error ? error.message : "claim source unreadable");
         process.exit(1);
@@ -991,7 +1012,7 @@ if (isCli) {
     dispatchOrRun(command === "deliver" ? "pipeline" : command, argv.slice(1));
   } else {
     console.error(
-      "Usage: delivery-loop init|update|connector add <name>|design-check --catalog <file>|claim-emit|design-compare|quality-trace|audit|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
+      "Usage: delivery-loop init|update|connector add <name>|design-check --catalog <file>|claim-emit|ticket-claims|design-compare|quality-trace|audit|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
     );
     process.exit(command ? 1 : 0);
   }

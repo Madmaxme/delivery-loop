@@ -19,9 +19,11 @@ import {
   designWorkOrderStop,
   figmaReadStop,
   figmaTokenValue,
+  ticketDesignSources,
   ticketFigmaUrls,
 } from "./design-gate.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
+import { parseClaimDocumentText } from "../quality/claim-contract.ts";
 import { parseFailureTraceText } from "../quality/failure-trace.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
@@ -547,13 +549,17 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
   const lines = [
     "When a Figma frame is listed below, designSource is that URL. The runner stops when the field is missing.",
     "When no Figma frame is listed and a land repo is a UI repo, workOrder.validation includes that repo's UI check command. The runner reads the check on the pull request head and stops when it is missing or red.",
-    "Ground and build read the committed claim emit at tools/quality/design-claims.json. They do not parse a Figma node, a ticket spec, or a zip in a feature file. A wrong claim is fixed in the adapter or the design source, then the emit is regenerated.",
+    "A provided design is the claim the proof agent must see on the changed screen. Holders are a Figma frame, a Linear image, a zip packet, or ticket text when that text is the spec. Emit those claims to tools/quality/ticket-claims.json for the changed place. Each claim names an openable route. tools/quality/design-claims.json stays the trunk smoke claim. A mockup amount or sample date is an example, not a required live value.",
   ];
+  const sources = ticketDesignSources(ticket).filter((source) => source.kind !== "text" || ticketFigmaUrls(ticket).length === 0);
   if (repos.length > 0) {
     lines.push(repos.map((repo) => `${repo.name}: \`${repo.check}\` (check \`${repo.checkName}\`)`).join("\n"));
   }
   if (deps.figmaGroundBlock) lines.push(deps.figmaGroundBlock);
   else if (frames.length > 0) lines.push(frames.map((url) => `- ${url}`).join("\n"));
+  if (sources.length > 0) {
+    lines.push(sources.map((source) => `- ${source.kind} ${source.locator}`).join("\n"));
+  }
   return lines.join("\n\n");
 }
 
@@ -2581,6 +2587,36 @@ async function journeyFileState(
   return { state: "unavailable", reason };
 }
 
+async function ticketClaimFileState(
+  deps: LoopDeps,
+  repo: RepoSpec,
+  ref: string,
+): Promise<"present" | "absent"> {
+  if (!deps.forge.readTextFile || !ref) return "absent";
+  let slug = "";
+  try {
+    const parsed = githubRepoFromUrl(repo.url);
+    slug = `${parsed.owner}/${parsed.repo}`;
+  } catch {
+    return "absent";
+  }
+  try {
+    const read = await deps.forge.readTextFile({
+      repo: slug,
+      branch: ref,
+      path: "tools/quality/ticket-claims.json",
+      endpoint: "contents",
+    });
+    if (read.status !== 200 || !read.text.trim()) return "absent";
+    const document = parseClaimDocumentText(read.text);
+    if (document.claims.length === 0) return "absent";
+    if (document.claims.some((claim) => claim.place.repo !== repo.name || !claim.place.route.trim())) return "absent";
+    return "present";
+  } catch {
+    return "absent";
+  }
+}
+
 async function journeyEvidenceOnRefs(
   deps: LoopDeps,
   text: string,
@@ -3089,6 +3125,16 @@ async function settleTrunk(
     }
     return { identifier: ticket.identifier, outcome: "blocked", detail: stages.reason };
   }
+  }
+  if (ticketDesignSources(ticket).length > 0) {
+    for (const row of rows) {
+      if (!designRepo(deps.pack.design, row.repo.name)) continue;
+      const claims = await ticketClaimFileState(deps, row.repo, row.sha);
+      if (claims === "present") continue;
+      const reason = `Ticket design claims are missing on the landed commit for \`${row.repo.name}\`. Write tools/quality/ticket-claims.json for the changed screen.`;
+      await applyOwnerHeal(deps, ticket, retryKey("proof", row.repo.name, "ticket-claims"), reason);
+      return { identifier: ticket.identifier, outcome: "land-blocked", detail: reason };
+    }
   }
   const gate = await applyRecordedProof(deps, ticket, rows, declared, receipt);
   if (!gate.ok) return gate.result;
@@ -4143,6 +4189,22 @@ async function landPull(
           current,
           retryKey("design", current.repo.name, "design-check"),
           `Design check returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${design.detail}${repair}`,
+          sleep,
+          tries,
+        );
+        if (paused) return paused;
+        continue;
+      }
+    }
+    if (ticketDesignSources(ticket).length > 0 && designRepo(deps.pack.design, current.repo.name) && !conflictHidesChecks) {
+      const claims = await ticketClaimFileState(deps, current.repo, current.branch);
+      if (claims !== "present") {
+        const paused = await healNo(
+          deps,
+          ticket,
+          current,
+          retryKey("proof", current.repo.name, "ticket-claims"),
+          `Ticket design claims are missing on \`${current.repo.name}\` branch \`${current.branch}\`. Write tools/quality/ticket-claims.json for the changed screen.`,
           sleep,
           tries,
         );

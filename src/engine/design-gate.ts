@@ -70,6 +70,53 @@ export function figmaUrlsFromText(text: string): string[] {
   return urls;
 }
 
+const IMAGE_NAME = /\.(png|jpe?g|webp|gif)(?:$|\?)/i;
+
+export type TicketDesignSource =
+  | { kind: "frame"; locator: string }
+  | { kind: "image"; locator: string }
+  | { kind: "packet"; locator: string }
+  | { kind: "text"; locator: string; text: string };
+
+function attachmentLooksLikeImage(filename: string, url: string, mimeType: string): boolean {
+  if (mimeType.startsWith("image/")) return true;
+  if (IMAGE_NAME.test(filename) || IMAGE_NAME.test(url)) return true;
+  return /uploads\.linear\.app\//i.test(url);
+}
+
+function attachmentLooksLikePacket(filename: string, url: string, mimeType: string): boolean {
+  return mimeType === "application/zip" || /\.zip(?:$|\?)/i.test(filename) || /\.zip(?:$|\?)/i.test(url);
+}
+
+/** Every design holder on the ticket. A Figma frame is one holder, not the only one. */
+export function ticketDesignSources(ticket: Ticket): TicketDesignSource[] {
+  const sources: TicketDesignSource[] = [];
+  const seen = new Set<string>();
+  const add = (source: TicketDesignSource) => {
+    const key = `${source.kind}:${source.locator}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push(source);
+  };
+  for (const url of ticketFigmaUrls(ticket)) add({ kind: "frame", locator: url });
+  for (const attachment of ticket.attachments) {
+    const url = attachment.sourceUrl.trim();
+    if (!url) continue;
+    if (figmaUrlsFromText(url).length > 0) continue;
+    if (attachmentLooksLikePacket(attachment.filename, url, attachment.mimeType)) {
+      add({ kind: "packet", locator: url });
+      continue;
+    }
+    if (attachmentLooksLikeImage(attachment.filename, url, attachment.mimeType)) {
+      add({ kind: "image", locator: url });
+    }
+  }
+  if (sources.length === 0 && ticket.body.trim()) {
+    add({ kind: "text", locator: ticket.identifier, text: ticket.body });
+  }
+  return sources;
+}
+
 /** Description, comments, and URLs the tracker already copied off attachments. */
 export function ticketFigmaUrls(ticket: Ticket): string[] {
   const urls = [
@@ -224,13 +271,20 @@ export function figmaFailureStatuses(text: string): number[] {
   return statuses;
 }
 
-/** 401, 403, and 404 are access. Any other failed read is a rejected request. */
+/** 401, 403, and 404 are access. A spent vendor wait stays in the loop. Any other failed read is a rejected request. */
 export function figmaReadStop(
   block: string,
   envName: string,
-): { outcome: "missing-credential" | "invalid-packet"; detail: string; footer: string } | null {
+): { outcome: "missing-credential" | "invalid-packet" | "trunk-waiting"; detail: string; footer: string } | null {
   const statuses = figmaFailureStatuses(block);
   if (statuses.length === 0) return null;
+  if (statuses.some((status) => status === 429) || /rate limit exceeded|rate_limit_exceeded|secondary rate limit/i.test(block)) {
+    return {
+      outcome: "trunk-waiting",
+      detail: "vendor-wait",
+      footer: "The vendor asked this read to wait. The ticket stays in the loop.",
+    };
+  }
   if (statuses.some((status) => status === 403 || status === 404)) {
     return {
       outcome: "missing-credential",
@@ -330,6 +384,9 @@ export async function designRepairText(input: {
         return `figma read failed: ${message}`;
       }) : "missing-credential: figma";
       blocks.push(`${url}\n${read}`);
+      if (/^figma read failed:\s*429\b/im.test(read) || /rate limit exceeded|rate_limit_exceeded/i.test(read)) {
+        return blocks.join("\n\n");
+      }
     }
     return blocks.join("\n\n");
   }

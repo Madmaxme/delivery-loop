@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 
-import { emitFrameClaims, emitPacketClaims, emitPrimitiveClaims, emitTextClaims, readZipEntries } from "./claim-adapters.ts";
+import { emitFrameClaims, emitImageClaims, emitPacketClaims, emitPrimitiveClaims, emitTextClaims, readZipEntries } from "./claim-adapters.ts";
 import { claimDocumentsEqual, parseClaimDocumentText, writeClaimDocument, type ClaimDocument } from "./claim-contract.ts";
 
 export type EmitRequest = {
-  adapter: "frame" | "text" | "packet" | "primitives";
+  adapter: "frame" | "text" | "packet" | "primitives" | "image";
   repo: string;
   route: string;
   locator: string;
@@ -26,6 +26,9 @@ export function emitClaims(request: EmitRequest): ClaimDocument {
       locator: request.locator,
       text: readFileSync(request.sourcePath, "utf8"),
     });
+  }
+  if (request.adapter === "image") {
+    return emitImageClaims({ repo: request.repo, route: request.route, locator: request.locator });
   }
   if (request.adapter === "packet") {
     if (!request.sourcePath) throw new Error("packet adapter needs a zip");
