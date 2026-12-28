@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4216,6 +4216,7 @@ function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
   try {
     let records = shaRecordsFromTracePaths(paths, pr.headSha);
     if (records.length === 0) {
+      for (const path of qualityFailureTracePaths(downloadedDir)) unlinkSync(path);
       downloadQualityFailureTraces(pr, downloadedDir);
       const refreshed = [
         ...(existsSync(local) ? [local] : []),
