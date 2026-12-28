@@ -130,6 +130,8 @@ export function readJsonRecord(text: string): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
+const JSON_FENCE = /```(?:json)?[ \t]*\n([\s\S]*?)\n```/g;
+
 function jsonValue(text: string): unknown {
   const trimmed = text.trim();
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -139,7 +141,7 @@ function jsonValue(text: string): unknown {
       return null;
     }
   }
-  const fences = [...trimmed.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)];
+  const fences = [...trimmed.matchAll(JSON_FENCE)];
   if (fences.length !== 1) return null;
   try {
     return JSON.parse((fences[0]?.[1] ?? "").trim());
@@ -148,14 +150,14 @@ function jsonValue(text: string): unknown {
   }
 }
 
-/** First JSON object or array, even when later text follows a pretty-printed value. */
-function firstJsonValue(text: string): unknown {
-  const src = text.trimStart();
-  if (!src.startsWith("{") && !src.startsWith("[")) return null;
+/** One JSON object or array starting at `start`, even when later text follows. */
+function jsonSlice(src: string, start: number): { value: unknown; end: number } | null {
+  const first = src[start];
+  if (first !== "{" && first !== "[") return null;
   let depth = 0;
   let inString = false;
   let escape = false;
-  for (let i = 0; i < src.length; i++) {
+  for (let i = start; i < src.length; i++) {
     const ch = src[i];
     if (inString) {
       if (escape) {
@@ -178,7 +180,7 @@ function firstJsonValue(text: string): unknown {
       depth -= 1;
       if (depth === 0) {
         try {
-          return JSON.parse(src.slice(0, i + 1));
+          return { value: JSON.parse(src.slice(start, i + 1)), end: i + 1 };
         } catch {
           return null;
         }
@@ -186,6 +188,21 @@ function firstJsonValue(text: string): unknown {
     }
   }
   return null;
+}
+
+/** JSON objects and arrays in order. Nested values stay inside their parent. */
+function jsonValuesIn(text: string): unknown[] {
+  const values: unknown[] = [];
+  for (let i = 0; i < text.length; ) {
+    const slice = jsonSlice(text, i);
+    if (slice) {
+      values.push(slice.value);
+      i = slice.end;
+    } else {
+      i += 1;
+    }
+  }
+  return values;
 }
 
 function priorRequest(value: unknown): PriorRequest | null {
@@ -342,15 +359,25 @@ function handoffFromValue(value: unknown): Handoff | null {
   };
 }
 
-/** One JSON object, or one fenced JSON object. A later line may be the object when texts are joined. */
+/** One JSON object, or one fenced JSON object. Prose may precede that object. A second object or fence is not a record. */
 export function readHandoff(text: string): Handoff | null {
-  const direct = handoffFromValue(jsonValue(text));
-  if (direct) return direct;
-  for (const line of text.split("\n")) {
-    const handoff = handoffFromValue(jsonValue(line));
-    if (handoff) return handoff;
+  const trimmed = text.trim();
+  const fences = [...trimmed.matchAll(JSON_FENCE)];
+  if (fences.length > 1) return null;
+  if (fences.length === 1) {
+    const fence = fences[0]!;
+    const start = fence.index ?? 0;
+    const outside = `${trimmed.slice(0, start)}\n${trimmed.slice(start + fence[0].length)}`;
+    if (jsonValuesIn(outside).length > 0) return null;
+    try {
+      return handoffFromValue(JSON.parse((fence[1] ?? "").trim()));
+    } catch {
+      return null;
+    }
   }
-  return null;
+  const values = jsonValuesIn(trimmed);
+  if (values.length !== 1) return null;
+  return handoffFromValue(values[0]);
 }
 
 export type HandoffDraft = Handoff;
@@ -639,12 +666,10 @@ function journeyEvidenceIn(text: string): JourneyEvidence | null {
   const take = (kind: JourneyEvidence | null) => {
     if (kind) kinds.push(kind);
   };
-  take(handoffFromValue(jsonValue(text))?.journeyEvidence ?? null);
-  take(handoffFromValue(firstJsonValue(text))?.journeyEvidence ?? null);
-  for (const line of text.split("\n")) {
-    take(handoffFromValue(jsonValue(line))?.journeyEvidence ?? null);
+  for (const value of jsonValuesIn(text)) {
+    take(handoffFromValue(value)?.journeyEvidence ?? null);
   }
-  for (const match of text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)) {
+  for (const match of text.matchAll(JSON_FENCE)) {
     take(readHandoff(match[1] ?? "")?.journeyEvidence ?? null);
   }
   if (kinds.includes("recorded")) return "recorded";
