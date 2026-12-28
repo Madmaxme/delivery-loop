@@ -4188,7 +4188,7 @@ function downloadQualityFailureTraces(pr: OpenPull, downloadedDir: string): void
     const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
     for (const run of runs) {
       if (!run.databaseId) continue;
-      if (run.conclusion !== "failure" && run.conclusion !== "timed_out" && run.conclusion !== "startup_failure") continue;
+      if (run.conclusion !== "failure" && run.conclusion !== "timed_out" && run.conclusion !== "startup_failure" && run.conclusion !== "cancelled") continue;
       spawnSync("gh", ["run", "download", String(run.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--pattern", "quality-failure-trace-*", "--dir", join(downloadedDir, String(run.databaseId))], { encoding: "utf8" });
     }
   } catch {
