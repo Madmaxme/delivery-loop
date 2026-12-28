@@ -3763,6 +3763,15 @@ function gitOk(dir: string, args: string[]): boolean {
   return run !== null && run.status === 0;
 }
 
+function runnerCheckoutDir(cwd: string): string | null {
+  if (existsSync(join(cwd, "src/engine")) && existsSync(join(cwd, ".git"))) return cwd;
+  const home = process.env.DELIVERY_LOOP_HOME?.trim();
+  if (home && existsSync(join(home, "src/engine")) && existsSync(join(home, ".git"))) return home;
+  const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
+  if (existsSync(join(root, "src/engine")) && existsSync(join(root, ".git"))) return root;
+  return null;
+}
+
 function defaultOwnerChange(deps: LoopDeps, ticket: Ticket, owner: string): OwnerChangeKind {
   const parsed = parseHealOwner(owner, deps.pack.repos.map((repo) => repo.name));
   if (!parsed) return "missing";
@@ -3771,7 +3780,10 @@ function defaultOwnerChange(deps: LoopDeps, ticket: Ticket, owner: string): Owne
   let base = "";
   let head = "";
   if (parsed.repo === "runner") {
-    const trunk = agentHome(deps.pack).trunk;
+    const engineDir = runnerCheckoutDir(cwd);
+    if (!engineDir) return "missing";
+    dir = engineDir;
+    const trunk = "main";
     const branch = `engine-heal/${ticket.identifier}`;
     if (!gitOk(dir, ["fetch", "origin", trunk]) || !gitOk(dir, ["fetch", "origin", branch])) return "missing";
     base = `origin/${trunk}`;

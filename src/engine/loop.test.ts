@@ -3913,6 +3913,58 @@ describe("loop", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it("reads the engine checkout when the runner owner is healed from the install", async () => {
+    const root = mkdtempSync(join(tmpdir(), "runner-install-"));
+    const bare = join(root, "origin.git");
+    const checkout = join(root, "runner");
+    const install = join(root, "install");
+    const git = (args: string[]) => {
+      const run = spawnSync("git", ["-C", checkout, ...args], { encoding: "utf8" });
+      assert.equal(run.status, 0, `${args.join(" ")}\n${run.stderr ?? ""}`);
+    };
+    assert.equal(spawnSync("git", ["init", "--bare", "-b", "main", bare], { encoding: "utf8" }).status, 0);
+    assert.equal(spawnSync("git", ["init", "-b", "main", checkout], { encoding: "utf8" }).status, 0);
+    git(["config", "user.email", "dev@example.com"]);
+    git(["config", "user.name", "Dev"]);
+    mkdirSync(join(checkout, "src/engine"), { recursive: true });
+    writeFileSync(join(checkout, "src/engine/stall.ts"), "export const rule = 1;\n");
+    git(["add", "src/engine/stall.ts"]);
+    git(["commit", "-m", "add stall"]);
+    git(["remote", "add", "origin", bare]);
+    git(["push", "origin", "main"]);
+    git(["checkout", "-b", "engine-heal/API-1"]);
+    writeFileSync(join(checkout, "src/engine/stall.ts"), "export const rule = 2;\n");
+    git(["add", "src/engine/stall.ts"]);
+    git(["commit", "-m", "change stall"]);
+    git(["push", "origin", "engine-heal/API-1"]);
+    mkdirSync(install, { recursive: true });
+    assert.equal(spawnSync("git", ["init", "-b", "main", install], { encoding: "utf8" }).status, 0);
+    const previousHome = process.env.DELIVERY_LOOP_HOME;
+    process.env.DELIVERY_LOOP_HOME = checkout;
+    const env = harness(BUILDABLE);
+    delete env.deps.ownerChange;
+    env.deps.cwd = install;
+    env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "runner/src/engine/stall.ts",
+    });
+    try {
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "land-blocked");
+      assert.match(result.detail, /procedure owner was edited/);
+      const body = JSON.parse(
+        env.deliveryState().markers.find((marker) => marker.kind === "owner-heal")?.body ?? "{}",
+      ) as { owner: string };
+      assert.equal(body.owner, "runner/src/engine/stall.ts");
+    } finally {
+      if (previousHome === undefined) delete process.env.DELIVERY_LOOP_HOME;
+      else process.env.DELIVERY_LOOP_HOME = previousHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("stores the first edit cause and owner and pauses for the next page", async () => {
     const env = harness(BUILDABLE);
     let checks = 0;
