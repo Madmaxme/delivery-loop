@@ -4188,7 +4188,7 @@ function downloadQualityFailureTraces(pr: OpenPull, downloadedDir: string): void
     const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
     for (const run of runs) {
       if (run.conclusion !== "failure" || !run.databaseId) continue;
-      spawnSync("gh", ["run", "download", String(run.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", join(downloadedDir, String(run.databaseId))], { encoding: "utf8" });
+      spawnSync("gh", ["run", "download", String(run.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--pattern", "quality-failure-trace-*", "--dir", join(downloadedDir, String(run.databaseId))], { encoding: "utf8" });
     }
   } catch {
     // The missing-trace message below is the heal reason when the artifact cannot be read.
