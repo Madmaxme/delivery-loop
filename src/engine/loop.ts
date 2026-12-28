@@ -4180,23 +4180,31 @@ function qualityFailureTracePaths(dir: string): string[] {
     .filter((path) => path.endsWith("quality-failure-trace.json"));
 }
 
+function downloadQualityFailureTraces(pr: OpenPull, downloadedDir: string): void {
+  try {
+    const repo = githubRepoFromUrl(pr.repo.url);
+    mkdirSync(downloadedDir, { recursive: true });
+    const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", "quality", "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
+    const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
+    const failed = runs.find((run) => run.conclusion === "failure" && run.databaseId);
+    if (failed?.databaseId) {
+      spawnSync("gh", ["run", "download", String(failed.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", downloadedDir], { encoding: "utf8" });
+    }
+  } catch {
+    // The missing-trace message below is the heal reason when the artifact cannot be read.
+  }
+}
+
+function shaRecordsFromTracePaths(paths: string[], sha: string) {
+  return paths.flatMap((path) => parseFailureTraceText(readFileSync(path, "utf8"))).filter((record) => record.sha === sha);
+}
+
 function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
   const dir = repoCheckoutDir(deps.cwd ?? process.cwd(), pr.repo, deps.pack);
   const local = join(dir, "tools/quality/quality-failure-trace.json");
   const downloadedDir = join(tmpdir(), "quality-failure-trace", pr.repo.name, pr.headSha);
   if (qualityFailureTracePaths(downloadedDir).length === 0) {
-    try {
-      const repo = githubRepoFromUrl(pr.repo.url);
-      mkdirSync(downloadedDir, { recursive: true });
-      const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", "quality", "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
-      const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
-      const failed = runs.find((run) => run.conclusion === "failure" && run.databaseId);
-      if (failed?.databaseId) {
-        spawnSync("gh", ["run", "download", String(failed.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", downloadedDir], { encoding: "utf8" });
-      }
-    } catch {
-      // The missing-trace message below is the heal reason when the artifact cannot be read.
-    }
+    downloadQualityFailureTraces(pr, downloadedDir);
   }
   const paths = [
     ...(existsSync(local) ? [local] : []),
@@ -4206,7 +4214,15 @@ function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
     return "Quality failure trace is missing. Heal reads that trace and does not invent the reason from log prose.";
   }
   try {
-    const records = paths.flatMap((path) => parseFailureTraceText(readFileSync(path, "utf8"))).filter((record) => record.sha === pr.headSha);
+    let records = shaRecordsFromTracePaths(paths, pr.headSha);
+    if (records.length === 0) {
+      downloadQualityFailureTraces(pr, downloadedDir);
+      const refreshed = [
+        ...(existsSync(local) ? [local] : []),
+        ...qualityFailureTracePaths(downloadedDir),
+      ];
+      records = shaRecordsFromTracePaths(refreshed, pr.headSha);
+    }
     if (records.length === 0) {
       return `Quality failure trace has no record for ${pr.headSha}.`;
     }
