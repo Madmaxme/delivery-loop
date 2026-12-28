@@ -2755,25 +2755,36 @@ async function landedQualityPassed(
     });
     if (probe.state !== "success") return false;
   }
-  return landedDesignPassed(deps, rows);
+  return true;
 }
 
 async function landedDesignPassed(
   deps: LoopDeps,
   rows: { repo: RepoSpec; sha: string }[],
 ): Promise<boolean> {
+  return (await landedDesignFailure(deps, rows)) === null;
+}
+
+async function landedDesignFailure(
+  deps: LoopDeps,
+  rows: { repo: RepoSpec; sha: string }[],
+): Promise<string | null> {
   for (const row of rows) {
     const spec = designRepo(deps.pack.design, row.repo.name);
     if (!spec) continue;
-    if (!deps.forge.designCheck) return false;
+    if (!deps.forge.designCheck) {
+      return `design check ${spec.checkName} missing on ${row.sha}`;
+    }
     const probe = await deps.forge.designCheck({
       repoUrl: row.repo.url,
       headSha: row.sha,
       name: spec.checkName,
     });
-    if (probe.state !== "success" || probe.headSha !== row.sha) return false;
+    if (probe.state !== "success" || probe.headSha !== row.sha) {
+      return probe.detail || `design check ${spec.checkName} did not pass on ${row.sha}`;
+    }
   }
-  return true;
+  return null;
 }
 
 /**
@@ -2789,6 +2800,8 @@ function journeyMissComment(
   evidence: string,
   receipt: string,
   unavailable: string[],
+  files: JourneyFileLookup,
+  qualityPassed: boolean,
 ): string {
   const proofs = parseJourneyProofs(evidence, deps.pack.journeySpec);
   const route = proofs.some((proof) => proof.kind === "route-test");
@@ -2797,6 +2810,12 @@ function journeyMissComment(
   );
   if (unavailable.length > 0 && route && !recordingGap) {
     return `Journey evidence for ${identifier} is recorded. The route-test file check could not run: ${unavailable.join("; ")}. The ticket stays in intake.`;
+  }
+  const routePresent = proofs
+    .filter((proof) => proof.kind === "route-test")
+    .every((proof) => files.onMerge(proof.repo, proof.path) || files.onTargets(proof.repo, proof.path));
+  if (route && routePresent && !qualityPassed) {
+    return `Journey evidence for ${identifier} is recorded. The quality check did not pass on the landed commit. The ticket stays in intake.`;
   }
   return `Journey evidence for ${identifier} is recorded. The route test is absent from the landed commit and configured delivery-stage refs. A web journey needs the recording URL in the build receipt. A mobile journey needs the route test on those refs under \`${journeySpecText(deps)}\`. The ticket stays in intake.`;
 }
@@ -3004,7 +3023,7 @@ async function applyRecordedProof(
   const proven =
     proofSatisfies(deps, provenText, proofReceipt, files.onMerge, qualityPassed) ||
     proofSatisfies(deps, provenText, proofReceipt, files.onTargets, qualityPassed);
-  const note = proven ? "" : journeyMissComment(deps, ticket.identifier, provenText, proofReceipt, files.unavailable);
+  const note = proven ? "" : journeyMissComment(deps, ticket.identifier, provenText, proofReceipt, files.unavailable, files, qualityPassed);
   if (!proven) {
     const cited = await proofFromLandedCommit(deps, ticket, rows);
     if (cited && await citedRouteSatisfies(deps, rows, declared, cited)) {
@@ -3138,6 +3157,13 @@ async function settleTrunk(
   }
   const gate = await applyRecordedProof(deps, ticket, rows, declared, receipt);
   if (!gate.ok) return gate.result;
+  const designFailure = await landedDesignFailure(deps, rows);
+  if (designFailure) {
+    const reason = `${designFailure}. The ticket stays in intake.`;
+    await applyOwnerHeal(deps, ticket, retryKey("design", rows[0]?.repo.name ?? "landed", "design-check"), reason);
+    await deps.tracker.comment(ticket.identifier, reason);
+    return { identifier: ticket.identifier, outcome: "land-blocked", detail: designFailure };
+  }
   if (!hold) {
     await publishCompletionProof(deps, ticket, gate.recorded, gate.proofReceipt, rows.map((row) => ({ repo: row.repo.name, sha: row.sha, url: row.url })));
   }

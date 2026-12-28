@@ -621,7 +621,7 @@ describe("loop", () => {
         ? { state: "success", detail: "quality success" }
         : { state: "pending", detail: "no Actions runs yet" };
     env.deps.forge.designCheck = async (input) =>
-      input.headSha === "def"
+      input.headSha === "def" || input.headSha === "trunk"
         ? { state: "success", detail: "ui-primitives success", headSha: input.headSha }
         : {
             state: "missing",
@@ -1428,6 +1428,52 @@ describe("loop", () => {
     assert.equal(result.outcome, "journey-missing");
     assert.equal(env.merged(), true);
     assert.equal(env.state(), "Todo");
+  });
+
+  it("does not call a present route test absent when the design check was skipped", async () => {
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
+    const env = harness(ground);
+    env.deps.pack = {
+      ...pack,
+      design: {
+        repos: [{
+          name: "api",
+          check: "npm test",
+          checkName: "ui-primitives",
+          tokenFile: "tokens.css",
+        }],
+      },
+    };
+    env.deps.journeyFileAt = ({ repo, ref, path }) =>
+      repo === "api" && path === "integration_test/signup_route_test.dart" && (ref === "trunk" || ref === "main");
+    env.deps.forge.designCheck = async (input) =>
+      input.headSha === "abc"
+        ? { state: "success", detail: "ui-primitives success", headSha: input.headSha }
+        : { state: "failure", detail: "ui-primitives skipped", headSha: input.headSha };
+    env.deps.forge.readTextFile = async (input) => {
+      if (input.path !== "tools/quality/ticket-claims.json") return { status: 404, text: "" };
+      return {
+        status: 200,
+        text: JSON.stringify({
+          source: { kind: "text", locator: "API-1", revision: "abc123" },
+          claims: [{
+            id: "api:/:presence:ticket-spec",
+            place: { repo: "api", route: "/" },
+            kind: "presence",
+            expected: "screen matches ticket spec",
+          }],
+        }),
+      };
+    };
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.equal(env.state(), "Todo");
+    assert.match(result.detail, /ui-primitives skipped/);
+    assert.equal(env.comments.some((body) => /route test is absent/.test(body)), false);
   });
 
   it("tells the build worker to publish the journey URL and omit only the proof prefix", async () => {
