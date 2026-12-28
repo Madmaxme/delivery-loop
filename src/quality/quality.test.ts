@@ -42,6 +42,23 @@ describe("quality failure trace", () => {
     assert.throws(() => parseFailureTraceText("Continue"), /not JSON/);
     assert.throws(() => parseFailureTraceText(JSON.stringify([{ gate: "design-compare" }])), /unknown or missing/);
   });
+
+  it("keeps a behavior-proof record beside an empty passing trace", () => {
+    const empty = parseFailureTraceText("[]");
+    const failed = parseFailureTraceText(writeFailureTrace([{
+      gate: "behavior-proof",
+      adapter: "behavior-proof",
+      reasonCode: "journey-failed",
+      claim: "customer-app/integration_test/auth_location_service_disabled_test.dart",
+      expected: "drive passed",
+      actual: "drive failed",
+      sha: "7c8d4a6e88897e2e61c7abd092608ddb79763a49",
+      repo: "customer-app",
+    }]));
+    const records = [...empty, ...failed].filter((record) => record.sha === "7c8d4a6e88897e2e61c7abd092608ddb79763a49");
+    assert.equal(records.length, 1);
+    assert.equal(records[0]?.gate, "behavior-proof");
+  });
 });
 
 describe("claim adapters", () => {

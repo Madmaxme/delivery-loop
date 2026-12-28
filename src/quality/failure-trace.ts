@@ -5,6 +5,7 @@ export const FAILURE_GATES = [
   "ui-primitives",
   "device-proof",
   "design-compare",
+  "behavior-proof",
 ] as const;
 
 export const FAILURE_ADAPTERS = [
@@ -18,6 +19,7 @@ export const FAILURE_ADAPTERS = [
   "packet",
   "primitives",
   "image",
+  "behavior-proof",
 ] as const;
 
 export const FAILURE_REASON_CODES = [
@@ -30,6 +32,7 @@ export const FAILURE_REASON_CODES = [
   "boot-failed",
   "sha-mismatch",
   "contract-drift",
+  "journey-failed",
 ] as const;
 
 export type FailureGate = (typeof FAILURE_GATES)[number];

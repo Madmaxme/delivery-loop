@@ -4173,12 +4173,18 @@ async function commitLand(
   return paused;
 }
 
+function qualityFailureTracePaths(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { recursive: true })
+    .map((name) => join(dir, String(name)))
+    .filter((path) => path.endsWith("quality-failure-trace.json"));
+}
+
 function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
   const dir = repoCheckoutDir(deps.cwd ?? process.cwd(), pr.repo, deps.pack);
   const local = join(dir, "tools/quality/quality-failure-trace.json");
   const downloadedDir = join(tmpdir(), "quality-failure-trace", pr.repo.name, pr.headSha);
-  const downloaded = join(downloadedDir, "quality-failure-trace.json");
-  if (!existsSync(local) && !existsSync(downloaded)) {
+  if (qualityFailureTracePaths(downloadedDir).length === 0) {
     try {
       const repo = githubRepoFromUrl(pr.repo.url);
       mkdirSync(downloadedDir, { recursive: true });
@@ -4192,17 +4198,15 @@ function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
       // The missing-trace message below is the heal reason when the artifact cannot be read.
     }
   }
-  const downloadedTrace = existsSync(downloaded)
-    ? downloaded
-    : existsSync(downloadedDir)
-      ? readdirSync(downloadedDir, { recursive: true }).map((name) => join(downloadedDir, String(name))).find((name) => name.endsWith("quality-failure-trace.json")) ?? ""
-      : "";
-  const path = existsSync(local) ? local : downloadedTrace;
-  if (!path) {
+  const paths = [
+    ...(existsSync(local) ? [local] : []),
+    ...qualityFailureTracePaths(downloadedDir),
+  ];
+  if (paths.length === 0) {
     return "Quality failure trace is missing. Heal reads that trace and does not invent the reason from log prose.";
   }
   try {
-    const records = parseFailureTraceText(readFileSync(path, "utf8")).filter((record) => record.sha === pr.headSha);
+    const records = paths.flatMap((path) => parseFailureTraceText(readFileSync(path, "utf8"))).filter((record) => record.sha === pr.headSha);
     if (records.length === 0) {
       return `Quality failure trace has no record for ${pr.headSha}.`;
     }
