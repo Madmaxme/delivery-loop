@@ -4186,9 +4186,9 @@ function downloadQualityFailureTraces(pr: OpenPull, downloadedDir: string): void
     mkdirSync(downloadedDir, { recursive: true });
     const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", "quality", "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
     const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
-    const failed = runs.find((run) => run.conclusion === "failure" && run.databaseId);
-    if (failed?.databaseId) {
-      spawnSync("gh", ["run", "download", String(failed.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", downloadedDir], { encoding: "utf8" });
+    for (const run of runs) {
+      if (run.conclusion !== "failure" || !run.databaseId) continue;
+      spawnSync("gh", ["run", "download", String(run.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", join(downloadedDir, String(run.databaseId))], { encoding: "utf8" });
     }
   } catch {
     // The missing-trace message below is the heal reason when the artifact cannot be read.
