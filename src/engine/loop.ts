@@ -23,7 +23,8 @@ import {
   ticketFigmaUrls,
 } from "./design-gate.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
-import { parseClaimDocumentText } from "../quality/claim-contract.ts";
+import { parseClaimDocumentText, writeClaimDocument } from "../quality/claim-contract.ts";
+import { emitTicketClaims } from "../quality/claim-adapters.ts";
 import { parseFailureTraceText } from "../quality/failure-trace.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
@@ -2617,6 +2618,63 @@ async function ticketClaimFileState(
   }
 }
 
+async function ticketClaimRoute(
+  deps: LoopDeps,
+  repo: RepoSpec,
+  ref: string,
+): Promise<string> {
+  if (!deps.forge.readTextFile || !ref) return "/";
+  try {
+    const parsed = githubRepoFromUrl(repo.url);
+    const read = await deps.forge.readTextFile({
+      repo: `${parsed.owner}/${parsed.repo}`,
+      branch: ref,
+      path: "tools/quality/design-claim-source.json",
+      endpoint: "contents",
+    });
+    if (read.status !== 200 || !read.text.trim()) return "/";
+    const route = (JSON.parse(read.text) as { route?: unknown }).route;
+    return typeof route === "string" && route.trim() ? route.trim() : "/";
+  } catch {
+    return "/";
+  }
+}
+
+async function ensureTicketClaimFile(
+  deps: LoopDeps,
+  ticket: Ticket,
+  repo: RepoSpec,
+  ref: string,
+): Promise<"present" | "absent"> {
+  const state = await ticketClaimFileState(deps, repo, ref);
+  if (state === "present") return "present";
+  if (!deps.forge.writeTextFile || !ref || /^[0-9a-f]{40}$/i.test(ref)) return "absent";
+  const sources = ticketDesignSources(ticket);
+  if (sources.length === 0) return "absent";
+  try {
+    const parsed = githubRepoFromUrl(repo.url);
+    const route = await ticketClaimRoute(deps, repo, ref);
+    const document = await emitTicketClaims({
+      repo: repo.name,
+      route,
+      sources,
+      figmaToken: figmaTokenValue({ figmaToken: deps.figmaToken, design: deps.pack.design }) ?? "",
+    });
+    const written = await deps.forge.writeTextFile({
+      repo: `${parsed.owner}/${parsed.repo}`,
+      branch: ref,
+      path: "tools/quality/ticket-claims.json",
+      text: writeClaimDocument(document),
+      message: `Write ticket design claims for ${ticket.identifier}.`,
+      endpoint: "contents",
+    });
+    if (written.status < 200 || written.status >= 300) return "absent";
+    return await ticketClaimFileState(deps, repo, ref);
+  } catch {
+    return "absent";
+  }
+}
+
 async function journeyEvidenceOnRefs(
   deps: LoopDeps,
   text: string,
@@ -4223,7 +4281,7 @@ async function landPull(
       }
     }
     if (ticketDesignSources(ticket).length > 0 && designRepo(deps.pack.design, current.repo.name) && !conflictHidesChecks) {
-      const claims = await ticketClaimFileState(deps, current.repo, current.branch);
+      const claims = await ensureTicketClaimFile(deps, ticket, current.repo, current.branch);
       if (claims !== "present") {
         const paused = await healNo(
           deps,
