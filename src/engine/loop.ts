@@ -4184,7 +4184,7 @@ function downloadQualityFailureTraces(pr: OpenPull, downloadedDir: string): void
   try {
     const repo = githubRepoFromUrl(pr.repo.url);
     mkdirSync(downloadedDir, { recursive: true });
-    const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", "quality", "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
+    const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", "quality", "--json", "databaseId,conclusion", "--limit", "20"], { encoding: "utf8" });
     const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
     for (const run of runs) {
       if (run.conclusion !== "failure" || !run.databaseId) continue;
