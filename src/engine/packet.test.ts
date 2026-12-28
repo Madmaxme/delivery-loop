@@ -431,6 +431,22 @@ describe("work order", () => {
     assert.equal(parseVerdict("The prompt lists BUILDABLE as a choice."), null);
   });
 
+  it("reads one pretty-printed or compact handoff after prose", () => {
+    const pretty = JSON.stringify(JSON.parse(PACKET), null, 2);
+    assert.equal(parseVerdict(`The charge path is already one handler.\n\n${pretty}`), "BUILDABLE");
+    assert.equal(parseWorkOrder(`The charge path is already one handler.\n\n${pretty}`)?.invariant, "charges-are-idempotent");
+    assert.equal(parseVerdict(`The charge path is already one handler.\n${PACKET}`), "BUILDABLE");
+    assert.equal(parseWorkOrder(`The charge path is already one handler.\n${PACKET}`)?.invariant, "charges-are-idempotent");
+  });
+
+  it("rejects a second JSON object after prose", () => {
+    const other = handoff((d) => { d.verdict = "NEEDS DIAGNOSIS"; d.workOrder = null; d.repos = []; });
+    assert.equal(readHandoff(`The charge path is already one handler.\n${PACKET}\n${other}`), null);
+    const pretty = JSON.stringify(JSON.parse(PACKET), null, 2);
+    const prettyOther = JSON.stringify(JSON.parse(other), null, 2);
+    assert.equal(readHandoff(`The charge path is already one handler.\n\n${pretty}\n${prettyOther}`), null);
+  });
+
   it("matches an invariant heading", () => {
     const doc = "# Invariants\n\n## charges-are-idempotent\n\nKeep it.\n";
     assert.equal(invariantExists(doc, "charges-are-idempotent"), true);
