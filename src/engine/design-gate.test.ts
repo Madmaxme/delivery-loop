@@ -426,6 +426,33 @@ describe("design gate", () => {
     assert.match(healPrompts.join("\n"), /ticket-claims\.json/);
   });
 
+  it("writes missing ticket design claims onto the ticket branch", async () => {
+    const env = harness(order({ validation: [UI_CHECK] }));
+    env.deps.forge.designCheck = async (input) => ({ state: "success", detail: "ui-primitives success", headSha: input.headSha });
+    let claimsText = "";
+    env.deps.forge.readTextFile = async (input) => {
+      if (input.path === "tools/quality/design-claim-source.json") {
+        return { status: 200, text: JSON.stringify({ route: "/" }) };
+      }
+      if (input.path !== "tools/quality/ticket-claims.json" || !claimsText) return { status: 404, text: "" };
+      return { status: 200, text: claimsText };
+    };
+    env.deps.forge.writeTextFile = async (input) => {
+      claimsText = input.text;
+      return { status: 201, actor: "qws-delivery[bot]" };
+    };
+    const healPrompts: string[] = [];
+    env.deps.ownerHeal = async (input) => {
+      healPrompts.push(input.prompt);
+      return '{"heal":"wait"}';
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(healPrompts.length, 0);
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.merged(), true);
+    assert.match(claimsText, /ticket-spec/);
+  });
+
   it("collects Linear image attachments as design sources", () => {
     const sources = ticketDesignSources(ticket({
       body: "Match the attached billing screen.",
