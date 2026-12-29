@@ -4206,16 +4206,30 @@ function qualityFailureTracePaths(dir: string): string[] {
     .filter((path) => path.endsWith("quality-failure-trace.json"));
 }
 
+/** `gh` reads GH_TOKEN. Mint identity remints for the forge and leaves a stale parent token in the environment. */
+export function githubCliEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const next = { ...env };
+  const command = env.DELIVERY_LOOP_GITHUB_MINT?.trim();
+  if (!command) return next;
+  const result = runMintCommand(command);
+  const minted = result.status === 0 ? interpretMintOutput(result.stdout, Date.now()) : null;
+  if (!minted || minted.expiresAtMs <= Date.now()) return next;
+  next.GH_TOKEN = minted.token;
+  next.GITHUB_TOKEN = minted.token;
+  return next;
+}
+
 function downloadQualityFailureTraces(pr: OpenPull, downloadedDir: string): void {
   try {
     const repo = githubRepoFromUrl(pr.repo.url);
     mkdirSync(downloadedDir, { recursive: true });
-    const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--json", "databaseId,conclusion", "--limit", "100"], { encoding: "utf8" });
+    const env = githubCliEnvironment();
+    const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--json", "databaseId,conclusion", "--limit", "100"], { encoding: "utf8", env });
     const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
     for (const run of runs) {
       if (!run.databaseId) continue;
       if (run.conclusion !== "failure" && run.conclusion !== "timed_out" && run.conclusion !== "startup_failure" && run.conclusion !== "cancelled") continue;
-      spawnSync("gh", ["run", "download", String(run.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--pattern", "quality-failure-trace-*", "--dir", join(downloadedDir, String(run.databaseId))], { encoding: "utf8" });
+      spawnSync("gh", ["run", "download", String(run.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--pattern", "quality-failure-trace-*", "--dir", join(downloadedDir, String(run.databaseId))], { encoding: "utf8", env });
     }
   } catch {
     // The missing-trace message below is the heal reason when the artifact cannot be read.
