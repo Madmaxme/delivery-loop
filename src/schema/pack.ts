@@ -297,6 +297,12 @@ export type ProjectPack = {
   qualityCommand: string;
   qualityWorkflow: string;
   /**
+   * Runs after quality is green and before the squash. Stdin is the stage
+   * verify object for this pull request head. A non-zero exit refuses the merge.
+   * Absent means quality is the only pre-merge check.
+   */
+  landCheckCommand?: string;
+  /**
    * Branch the coding agent pushes, with `{issue}` and `{repo}`.
    * The runner lands that ref only when origin has it.
    */
@@ -422,6 +428,12 @@ export function loadPack(path: string): ProjectPack {
   if (!raw.qualityCommand?.trim()) throw new Error(`${path} needs qualityCommand`);
   raw.status = { ...defaultStatus(), ...raw.status };
   raw.qualityWorkflow = raw.qualityWorkflow || "quality";
+  if (raw.landCheckCommand !== undefined) {
+    if (typeof raw.landCheckCommand !== "string" || !raw.landCheckCommand.trim()) {
+      throw new Error(`${path} landCheckCommand must be a non-empty command`);
+    }
+    raw.landCheckCommand = raw.landCheckCommand.trim();
+  }
   raw.connectors = raw.connectors ?? [];
   raw.commitActors = raw.commitActors ?? [];
   raw.journeySpec = journeySpecPattern(raw.journeySpec);

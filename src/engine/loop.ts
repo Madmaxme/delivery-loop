@@ -520,6 +520,7 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     "decision is one sentence that cites that id. symbols are repo/path#symbol. repos are names from the land-repo list.",
     "criteria is the acceptance matrix: stable unique ids, exact text, and source. Preserve every distinct requirement from the ticket and linked evidence.",
     "Build and stage verification reuse those ids and that text.",
+    "Each criterion id appears in the name of a test that proves that criterion. Land refuses a pull request whose tests omit a criterion id.",
     "A criterion may name stages and repos. An omitted list applies it to every stage, or to every repo that stage landed. A stage receipt covers exactly the criteria that apply to it. Evidence from another stage is not reused.",
     "Every BUILDABLE handoff sets priorRequest to { kind: none }, { kind: kept }, { kind: replaced, identifier }, or { kind: ask }.",
     "none means no written rule asked for the current behavior. kept means one did and this ticket keeps it. replaced names the ticket this one undoes. ask means a rule asked for the current behavior and this ticket does not undo it. The runner records ask as kept.",
@@ -988,6 +989,9 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
     return { identifier: ticket.identifier, outcome: "skipped-lease", detail: "lease held" };
   }
   if (await alreadyFinished(deps, ticket)) {
+    if (deps.until === "ground") {
+      return { identifier: ticket.identifier, outcome: "verdict", detail: "already finished" };
+    }
     return { identifier: ticket.identifier, outcome: "landed", detail: "already finished" };
   }
 
@@ -1097,10 +1101,16 @@ async function runHeldTicket(
         parseOutsideGrant(ground.text) !== "open" &&
         journeyRequiresProof(ground.text);
       if (unverified && commits) {
+        if (deps.until === "ground") {
+          return { identifier: ticket.identifier, outcome: "verdict", detail: verdict };
+        }
         await writeWorkOrder(deps, ticket, ground.text, ground.text);
         return settleTrunk(deps, ticket, false, commits, "already on trunk", ground.text, ground.text);
       }
       if (parked === deps.pack.status.complete && commits && commits.length > 0) {
+        if (deps.until === "ground") {
+          return { identifier: ticket.identifier, outcome: "verdict", detail: verdict };
+        }
         await writeWorkOrder(deps, ticket, ground.text, ground.text);
         return settleTrunk(
           deps,
@@ -1168,8 +1178,14 @@ async function runHeldTicket(
     if (!preview || preview.symbols.length === 0) {
       const commits = trunkTicketCommits(deps, ticket.identifier, ground.text);
       if (commits && commits.length > 0) {
+        if (deps.until === "ground") {
+          return { identifier: ticket.identifier, outcome: "verdict", detail: "BUILDABLE" };
+        }
         await writeMarker(deps, ticket, "work-order", JSON.stringify({ ground: ground.text, receipt: ground.text, criteriaRevision: ticket.criteriaRevision }));
         return settleTrunk(deps, ticket, false, commits, "prior request already on trunk", ground.text, ground.text);
+      }
+      if (deps.until === "ground") {
+        return { identifier: ticket.identifier, outcome: "verdict", detail: "BUILDABLE" };
       }
       await deps.tracker.setState(ticket.identifier, "Canceled", ticket.criteriaRevision);
       return { identifier: ticket.identifier, outcome: "verdict", detail: "prior-request-kept" };
@@ -3151,11 +3167,14 @@ async function settleTrunk(
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "wait", hold, rows: candidates, declared, receipt: carried } satisfies LandResume));
     return { identifier: ticket.identifier, outcome: "trunk-waiting", detail: waiting.map((row) => `${row.repo} ${row.sha}`).join(" ") };
   }
-  const order = parseWorkOrder(declared);
+  const saved = resumeProofTexts(deps, ticket);
+  const matrix = acceptanceMatrixText([declared, receipt, saved.declared, saved.receipt]);
+  const order = matrix ? parseWorkOrder(matrix) : null;
   const shippedWithoutPacket =
     !order &&
     (parseVerdict(declared) === "ALREADY SHIPPED" || parseVerdict(receipt) === "ALREADY SHIPPED");
-  if (!order && !shippedWithoutPacket) {
+  const deliverStages = deps.pack.promotionStages.some((stage) => stage.authorization === "deliver");
+  if (!order && (!shippedWithoutPacket || deliverStages)) {
     return { identifier: ticket.identifier, outcome: "invalid-packet", detail: "acceptance matrix missing from saved work order" };
   }
   if (order) {
@@ -4234,6 +4253,46 @@ function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
   }
 }
 
+async function refuseLandCheck(
+  deps: LoopDeps,
+  ticket: Ticket,
+  pr: OpenPull,
+  orderText: string,
+): Promise<TicketResult | null> {
+  const command = deps.pack.landCheckCommand?.trim();
+  if (!command) return null;
+  const saved = resumeProofTexts(deps, ticket);
+  const matrix = acceptanceMatrixText([orderText, saved.declared, saved.receipt]);
+  const order = matrix ? parseWorkOrder(matrix) : null;
+  if (!order) {
+    const detail = "acceptance matrix missing from saved work order";
+    await deps.tracker.comment(ticket.identifier, `Land refused on ${pr.url}. ${detail}`);
+    return { identifier: ticket.identifier, outcome: "land-blocked", detail };
+  }
+  const input: StageVerifyInput = {
+    ticketId: ticket.identifier,
+    stageId: "land",
+    target: "land",
+    criteriaRevision: ticket.criteriaRevision,
+    landedShas: [{ repo: pr.repo.name, sha: pr.headSha }],
+    criteria: order.criteria,
+    releaseSet: { [pr.repo.name]: pr.headSha },
+  };
+  const ran = await runStageCommand(deps, command, pr.repo, input);
+  if (!ran.failed && !ran.timedOut) return null;
+  const detail = ran.timedOut ? `${command} timed out` : ran.failed ?? `${command} refused the land`;
+  const paused = await healNo(
+    deps,
+    ticket,
+    pr,
+    retryKey("land-check", pr.repo.name, shipNoSignature(detail) || "land-check"),
+    `Land check returned no on \`${pr.repo.name}\` branch \`${pr.branch}\`.\n${detail}`,
+    deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms))),
+    { waits: 0, login: false },
+  );
+  return paused ?? { identifier: ticket.identifier, outcome: "land-blocked", detail };
+}
+
 async function landPull(
   deps: LoopDeps,
   ticket: Ticket,
@@ -4399,6 +4458,8 @@ async function landPull(
       await sleep(MERGE_SETTLE_MS);
       continue;
     }
+    const refused = await refuseLandCheck(deps, ticket, { ...current, headSha: head }, orderText);
+    if (refused) return refused;
     return { headSha: head };
   }
   const paused = pauseLand(

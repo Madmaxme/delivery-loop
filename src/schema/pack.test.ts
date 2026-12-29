@@ -38,6 +38,8 @@ describe("pack requirements", () => {
     assert.throws(() => loadPack(write(base.replace("eligibility:\n  mode: none\n", ""))), /eligibility/);
     assert.throws(() => loadPack(write(base.replace("landingStrategy: pull-request\n", ""))), /landingStrategy/);
     assert.throws(() => loadPack(write(base.replace("promotionStages: []\n", ""))), /promotionStages/);
+    assert.throws(() => loadPack(write(`${base}landCheckCommand: "  "\n`)), /landCheckCommand/);
+    assert.equal(loadPack(write(`${base}landCheckCommand: land-check\n`)).landCheckCommand, "land-check");
     assert.throws(() => loadPack(write(base.replace("  complete: Dev Complete\n", ""))), /status.complete/);
     assert.deepEqual(loadPack(write(base)).eligibility, { mode: "none" });
     assert.deepEqual(loadPack(write(base)).trace, { kind: "none" });

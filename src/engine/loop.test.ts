@@ -3418,6 +3418,137 @@ describe("loop", () => {
     assert.equal(env.state(), "Dev Complete");
   });
 
+  it("stops ground on an already-shipped ticket before settle", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "not-applicable";
+    }));
+    env.deps.until = "ground";
+    env.deps.ticketOnTrunk = () => "shipped";
+    env.deps.lookupHead = () => "shipped";
+    const commands: string[] = [];
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [
+        { id: "delivery", target: "opaque-target", authorization: "deliver", promoteCommand: "promote", repos: ["api"], verifyCommand: "verify" },
+      ],
+    };
+    env.deps.runPackCommand = (command) => {
+      commands.push(command);
+      return { status: 0, stdout: "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "verdict");
+    assert.equal(result.detail, "ALREADY SHIPPED");
+    assert.equal(env.state(), "Todo");
+    assert.deepEqual(commands, []);
+  });
+
+  it("stops ground on a kept prior request that is already on trunk", async () => {
+    const env = harness(revise(BUILDABLE, (draft) => {
+      draft.priorRequest = { kind: "ask" };
+      draft.workOrder!.symbols = [];
+    }));
+    env.deps.until = "ground";
+    env.deps.ticketOnTrunk = () => "shipped";
+    env.deps.lookupHead = () => "shipped";
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "verdict");
+    assert.equal(result.detail, "BUILDABLE");
+    assert.equal(env.state(), "Todo");
+    assert.equal(env.merged(), false);
+  });
+
+  it("promotes an already-shipped ticket from the saved acceptance matrix", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "not-applicable";
+    }));
+    env.deps.ticketOnTrunk = () => "shipped";
+    env.deps.lookupHead = () => "shipped";
+    await env.deps.tracker.stateStore!.writeDeliveryState("API-1", {
+      schemaVersion: 2,
+      markers: [{
+        kind: "work-order",
+        body: JSON.stringify({ ground: BUILDABLE, receipt: "", criteriaRevision: "a".repeat(64) }),
+        createdAt: new Date(0).toISOString(),
+      }],
+      stageReceipts: [],
+    });
+    const commands: string[] = [];
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [
+        { id: "delivery", target: "opaque-target", authorization: "deliver", promoteCommand: "promote", repos: ["api"], verifyCommand: "verify" },
+      ],
+    };
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      commands.push(command);
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as StageVerifyInput;
+      return {
+        status: 0,
+        stdout: receiptFor({
+          stageId: input.stageId,
+          target: input.target,
+          criteriaRevision: input.criteriaRevision,
+          deployed: input.landedShas,
+        }),
+      };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.state(), "Dev Complete");
+    assert.deepEqual(commands, ["promote", "verify"]);
+  });
+
+  it("does not complete an already-shipped ticket when promotion has no acceptance matrix", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "not-applicable";
+    }));
+    env.deps.ticketOnTrunk = () => "shipped";
+    env.deps.lookupHead = () => "shipped";
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [
+        { id: "delivery", target: "opaque-target", authorization: "deliver", promoteCommand: "promote", repos: ["api"], verifyCommand: "verify" },
+      ],
+    };
+    const commands: string[] = [];
+    env.deps.runPackCommand = (command) => {
+      commands.push(command);
+      return { status: 0, stdout: "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "invalid-packet");
+    assert.equal(env.state(), "Todo");
+    assert.deepEqual(commands, []);
+  });
+
+  it("refuses the merge when the land check fails", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.pack = { ...pack, landCheckCommand: "land-check" };
+    env.deps.runPackCommand = (command) => {
+      if (command === "land-check") return { status: 1, stdout: "", stderr: "AC1 has no tagged test at the landed SHA" };
+      return { status: 0, stdout: "" };
+    };
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(env.merged(), false);
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /no tagged test/);
+  });
+
 
   it("records route proof on an exact-SHA-verified delivery ref", async () => {
     const env = harness(BUILDABLE);
