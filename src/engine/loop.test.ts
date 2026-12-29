@@ -11,7 +11,7 @@ import type { CompileProgramResult } from "./linear-harness-policy.ts";
 import { proofLinesFor } from "../../scripts/journey-proof.mjs";
 import { handoffText, type HandoffDraft, type JourneyProof } from "./packet.ts";
 import { gitAskpassPath } from "./credentials.ts";
-import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
+import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deliver, deliveryExitCode, formatTicketProgress, githubCliEnvironment, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
 import { classifyQualityCause } from "./quality-cause.ts";
 import type { RunObservation } from "./trace.ts";
 
@@ -5591,6 +5591,27 @@ describe("ci fix limit", () => {
     } finally {
       if (previous === undefined) delete process.env.GH_TOKEN;
       else process.env.GH_TOKEN = previous;
+    }
+  });
+
+  it("gives gh the minted token when the parent GH_TOKEN is stale", () => {
+    const previousToken = process.env.GH_TOKEN;
+    const previousGithub = process.env.GITHUB_TOKEN;
+    const previousMint = process.env.DELIVERY_LOOP_GITHUB_MINT;
+    process.env.GH_TOKEN = "stale-parent-token";
+    process.env.GITHUB_TOKEN = "stale-parent-token";
+    process.env.DELIVERY_LOOP_GITHUB_MINT = "node -e \"process.stdout.write(JSON.stringify({token:'fresh-installation-token',expires_at:'2099-01-01T00:00:00.000Z'}))\"";
+    try {
+      const env = githubCliEnvironment();
+      assert.equal(env.GH_TOKEN, "fresh-installation-token");
+      assert.equal(env.GITHUB_TOKEN, "fresh-installation-token");
+    } finally {
+      if (previousToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = previousToken;
+      if (previousGithub === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = previousGithub;
+      if (previousMint === undefined) delete process.env.DELIVERY_LOOP_GITHUB_MINT;
+      else process.env.DELIVERY_LOOP_GITHUB_MINT = previousMint;
     }
   });
 
