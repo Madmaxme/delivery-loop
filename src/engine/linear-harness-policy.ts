@@ -3,6 +3,7 @@
  * Status names come from the project file.
  */
 
+import { compareIssueIdentifiers, sortIntakeTickets } from "./intake-rank.ts";
 import { Read } from "./read.ts";
 
 /** `/sweep` intake — archived mid-states (In Progress, Ready for Dev) are not restored. */
@@ -761,6 +762,7 @@ export type ProgramBlockedByEdge = {
 export type ProgramIssue = {
   id: string;
   blockedBy: string[];
+  priority?: number;
   /** Present when compiled from Linear — used to prune stale fill edges. */
   blockedByRelations?: ProgramBlockedByEdge[];
 };
@@ -795,6 +797,7 @@ export type LinearProgramIssueSnapshot = {
   labels: string[];
   milestoneId: string | null;
   blockedBy: IssueBlocker[];
+  priority?: number;
 };
 
 export type LinearProgramSnapshot = {
@@ -984,6 +987,7 @@ export function compileDeliveryProgramFromLinear(
         return {
           id: i.identifier.toUpperCase(),
           blockedBy,
+          priority: i.priority ?? 0,
           ...(blockedByRelations.length ? { blockedByRelations } : {}),
         };
       });
@@ -1213,12 +1217,7 @@ export function programIssueIndex(
 /** Program mode: one in-flight ticket. Empty PM graphs are not a parallel ready-set. */
 export const PROGRAM_WIP_LIMIT = 1;
 
-export function compareIssueIdentifiers(a: string, b: string): number {
-  const na = parseInt(a.replace(/^[A-Za-z][A-Za-z0-9]*-/i, ""), 10);
-  const nb = parseInt(b.replace(/^[A-Za-z][A-Za-z0-9]*-/i, ""), 10);
-  if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
-  return a.toUpperCase().localeCompare(b.toUpperCase());
-}
+export { compareIssueIdentifiers };
 
 export type GraphFillEdge = {
   blocker: string;
@@ -1545,7 +1544,16 @@ export function pickProgramFrontier(
   const todo = ready.filter(
     (id) => (states[id] ?? "").trim().toLowerCase() === "todo",
   );
-  const ordered = (todo.length ? todo : ready).sort(compareIssueIdentifiers);
+  const pool = todo.length ? todo : ready;
+  const ranked = pool.map((id) => {
+    const issue = slice.issues.find((row) => row.id.toUpperCase() === id);
+    return {
+      identifier: id,
+      priority: issue?.priority ?? 0,
+      blockedBy: (issue?.blockedBy ?? []).map((blocker) => ({ identifier: blocker })),
+    };
+  });
+  const ordered = sortIntakeTickets(ranked).map((row) => row.identifier);
   return ordered.slice(0, Math.max(0, wip));
 }
 

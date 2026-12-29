@@ -57,6 +57,10 @@ export type Ticket = {
   labels: string[];
   issueType: string | null;
   assigneeId: string | null;
+  /** Linear priority. 1 Urgent, 2 High, 3 Medium, 4 Low, 0 none. */
+  priority?: number;
+  /** Tracker user that created the ticket. */
+  creatorId?: string | null;
   fieldValues: Record<string, JsonValue>;
   attachments: TicketAttachment[];
   criteriaRevision: string;
@@ -74,6 +78,16 @@ export type Ticket = {
 export type TrackerAdapter = {
   kind: string;
   listIntake(opts?: { project?: string }): Promise<Ticket[]>;
+  /** Tickets in one workflow state. Absent when the tracker cannot list by state. */
+  listByState?(state: string, opts?: { project?: string }): Promise<Ticket[]>;
+  /** The authenticated tracker user. Absent when the tracker has no viewer. */
+  viewerId?(): Promise<string | null>;
+  /** Who last moved the ticket into `state`, and whether title or description changed after that. */
+  holdFacts?(identifier: string, state: string): Promise<{
+    actorId: string | null;
+    enteredAt: string | null;
+    contentChangedAfter: boolean;
+  } | null>;
   get(identifier: string): Promise<Ticket>;
   comment(identifier: string, body: string): Promise<void>;
   setState(identifier: string, state: string, expectedCriteriaRevision: string): Promise<void>;

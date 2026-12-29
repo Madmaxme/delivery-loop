@@ -27,6 +27,8 @@ import { parseClaimDocumentText, writeClaimDocument } from "../quality/claim-con
 import { emitTicketClaims } from "../quality/claim-adapters.ts";
 import { parseFailureTraceText } from "../quality/failure-trace.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
+import { sortIntakeTickets } from "./intake-rank.ts";
+import { HOLD_REVISION_KIND, citedNeedsRescope, machineBacklogEntersIntake, machineParkReturns } from "./hold-return.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
 import {
   compileDeliveryProgramFromLinear,
@@ -1124,7 +1126,12 @@ async function runHeldTicket(
       }
       const owner = verdict === "DUPLICATE" ? foreignRingJoin(ground.text, ticket.identifier) : null;
       if (owner) await keepJoinedEvidence(deps, ticket, owner, ground.text);
-      if (parked) await deps.tracker.setState(ticket.identifier, parked, ticket.criteriaRevision);
+      if (parked) {
+        await deps.tracker.setState(ticket.identifier, parked, ticket.criteriaRevision);
+        if (parked === deps.pack.status.hold) {
+          await writeMarker(deps, ticket, HOLD_REVISION_KIND, ticket.criteriaRevision);
+        }
+      }
     }
     return {
       identifier: ticket.identifier,
@@ -4622,8 +4629,47 @@ async function intakeScope(deps: LoopDeps, ticket: Ticket): Promise<IntakeCandid
   return { id: ticket.identifier, repos: recordedLandRepos(deps, ticket) };
 }
 
+async function returnClearedHolds(deps: LoopDeps): Promise<void> {
+  const hold = deps.pack.status.hold?.trim();
+  if (!hold || !deps.tracker.listByState || !deps.tracker.viewerId || !deps.tracker.holdFacts) return;
+  const viewer = await deps.tracker.viewerId();
+  const held = await deps.tracker.listByState(hold, deps.project ? { project: deps.project } : undefined);
+  for (const ticket of held) {
+    const facts = await deps.tracker.holdFacts(ticket.identifier, hold);
+    const state = await readDeliveryState(deps, ticket);
+    const parkRevision = state.markers.find((marker) => marker.kind === HOLD_REVISION_KIND)?.body ?? null;
+    const returns = machineParkReturns({
+      parkedByDelivery: Boolean(viewer && facts?.actorId === viewer),
+      citedRescope: citedNeedsRescope(ticket.comments.map((comment) => comment.body)),
+      parkRevision,
+      criteriaRevision: ticket.criteriaRevision,
+      contentChangedAfterPark: facts?.contentChangedAfter === true,
+    });
+    if (!returns) continue;
+    await deps.tracker.setState(ticket.identifier, deps.pack.status.intake, ticket.criteriaRevision);
+  }
+}
+
+async function enterMachineBacklog(deps: LoopDeps): Promise<void> {
+  const backlog = deps.pack.status.machineBacklog?.trim();
+  if (!backlog || !deps.tracker.listByState || !deps.tracker.viewerId) return;
+  const viewer = await deps.tracker.viewerId();
+  const rows = await deps.tracker.listByState(backlog, deps.project ? { project: deps.project } : undefined);
+  for (const ticket of rows) {
+    if (!machineBacklogEntersIntake({ creatorId: ticket.creatorId, viewerId: viewer })) continue;
+    await deps.tracker.setState(ticket.identifier, deps.pack.status.intake, ticket.criteriaRevision);
+  }
+}
+
+/** Same return rule the sweep page runs, plus machine cards left in the named backlog. */
+export async function alignOpenTickets(deps: LoopDeps): Promise<void> {
+  await returnClearedHolds(deps);
+  await enterMachineBacklog(deps);
+}
+
 export async function sweep(deps: LoopDeps): Promise<TicketResult[]> {
   await probeConfiguredCredentials(deps);
+  await alignOpenTickets(deps);
   if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
   const settled = new Set<string>();
   const blocked = new Set<string>();
@@ -4668,9 +4714,10 @@ export async function sweep(deps: LoopDeps): Promise<TicketResult[]> {
   };
 
   for (let pass = 0; pass < MAX_SWEEP_PASSES; pass++) {
-    const tickets = await deps.tracker.listIntake(
+    await alignOpenTickets(deps);
+    let tickets = sortIntakeTickets(await deps.tracker.listIntake(
       deps.project ? { project: deps.project } : undefined,
-    );
+    ));
     const moved = { value: false };
     let idle = false;
     while (!idle) {
@@ -4781,6 +4828,9 @@ export async function sweep(deps: LoopDeps): Promise<TicketResult[]> {
           await drain(moved);
           return results;
         }
+        tickets = sortIntakeTickets(await deps.tracker.listIntake(
+          deps.project ? { project: deps.project } : undefined,
+        ));
         if (moved.value) break;
         continue;
       }
