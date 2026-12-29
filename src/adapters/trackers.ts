@@ -277,6 +277,8 @@ type LinearIssue = {
   title: string;
   description?: string | null;
   state?: { name: string };
+  priority?: number | null;
+  creator?: { id: string } | null;
   assignee?: { id: string } | null;
   project?: { name: string } | null;
   labels?: { nodes: { name: string }[] };
@@ -379,6 +381,8 @@ export function linearTracker(opts: {
       labels: (issue.labels?.nodes ?? []).map((l) => l.name),
       issueType: null,
       assigneeId: issue.assignee?.id ?? null,
+      priority: typeof issue.priority === "number" ? issue.priority : 0,
+      creatorId: issue.creator?.id ?? null,
       fieldValues,
       attachments,
       criteriaRevision: criteriaRevision({
@@ -399,6 +403,8 @@ export function linearTracker(opts: {
   const issueFields = `
     id identifier title description
     state { name }
+    priority
+    creator { id }
     assignee { id }
     project { name }
     labels { nodes { name } }
@@ -406,6 +412,35 @@ export function linearTracker(opts: {
     attachments { nodes { url title } }
     inverseRelations { nodes { type issue { identifier state { name } } } }
   `;
+
+  async function listIssuesInState(state: string, filter?: { project?: string }): Promise<Ticket[]> {
+    const tickets: Ticket[] = [];
+    let after: string | null = null;
+    const projectFilter = filter?.project
+      ? `, project: { name: { eq: ${JSON.stringify(filter.project)} } }`
+      : "";
+    for (;;) {
+      const data = await gql<{
+        issues: {
+          nodes: LinearIssue[];
+          pageInfo?: { hasNextPage: boolean; endCursor: string | null };
+        };
+      }>(
+        `query($team: String!, $state: String!, $after: String) {
+          issues(filter: { team: { key: { eq: $team } }, state: { name: { eq: $state } }${projectFilter} }, first: 100, after: $after) {
+            nodes { ${issueFields} }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+        { team: opts.team, state, after },
+      );
+      tickets.push(...data.issues.nodes.map(toTicket));
+      if (!data.issues.pageInfo?.hasNextPage) break;
+      after = data.issues.pageInfo.endCursor;
+      if (!after) break;
+    }
+    return tickets;
+  }
 
   async function fetchTicket(identifier: string): Promise<Ticket> {
     const number = Number(identifier.split("-").pop());
@@ -455,18 +490,54 @@ export function linearTracker(opts: {
     kind: "linear",
     stateStore,
     async listIntake(filter?: { project?: string }) {
-      const projectFilter = filter?.project
-        ? `, project: { name: { eq: ${JSON.stringify(filter.project)} } }`
-        : "";
-      const data = await gql<{ issues: { nodes: LinearIssue[] } }>(
-        `query($team: String!, $state: String!) {
-          issues(filter: { team: { key: { eq: $team } }, state: { name: { eq: $state } }${projectFilter} }, first: 50) {
-            nodes { ${issueFields} }
+      return listIssuesInState(opts.intakeState, filter);
+    },
+    async listByState(state: string, filter?: { project?: string }) {
+      return listIssuesInState(state, filter);
+    },
+    async viewerId() {
+      const data = await gql<{ viewer: { id: string } | null }>(`query { viewer { id } }`, {});
+      return data.viewer?.id ?? null;
+    },
+    async holdFacts(identifier: string, state: string) {
+      const number = Number(identifier.split("-").pop());
+      const data = await gql<{
+        issues: {
+          nodes: {
+            history: {
+              nodes: {
+                createdAt: string;
+                actor: { id: string } | null;
+                toState: { name: string } | null;
+                fromTitle: string | null;
+                toTitle: string | null;
+                updatedDescription: boolean | null;
+              }[];
+            };
+          }[];
+        };
+      }>(
+        `query($team: String!, $number: Float!) {
+          issues(filter: { team: { key: { eq: $team } }, number: { eq: $number } }, first: 1) {
+            nodes {
+              history(first: 250) {
+                nodes { createdAt actor { id } toState { name } fromTitle toTitle updatedDescription }
+              }
+            }
           }
         }`,
-        { team: opts.team, state: opts.intakeState },
+        { team: opts.team, number },
       );
-      return data.issues.nodes.map(toTicket);
+      const nodes = [...(data.issues.nodes[0]?.history.nodes ?? [])]
+        .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+      const entered = [...nodes].reverse().find((node) => node.toState?.name === state);
+      if (!entered) return null;
+      const enteredAt = Date.parse(entered.createdAt);
+      const contentChangedAfter = nodes.some((node) => {
+        if (Date.parse(node.createdAt) <= enteredAt) return false;
+        return Boolean(node.updatedDescription) || (node.toTitle != null && node.toTitle !== node.fromTitle);
+      });
+      return { actorId: entered.actor?.id ?? null, enteredAt: entered.createdAt, contentChangedAfter };
     },
     get: fetchTicket,
     comment: createComment,
@@ -603,6 +674,7 @@ async function linearProjectSnapshot(
     identifier: string;
     labels: { nodes: { name: string }[] };
     state: { name: string } | null;
+    priority?: number | null;
     projectMilestone: { id: string } | null;
     inverseRelations: {
       nodes: { id?: string; type: string; issue: { identifier: string; state: { name: string } | null } }[];
@@ -620,6 +692,7 @@ async function linearProjectSnapshot(
             identifier
             labels { nodes { name } }
             state { name }
+            priority
             projectMilestone { id }
             inverseRelations { nodes { id type issue { identifier state { name } } } }
           }
@@ -648,6 +721,7 @@ async function linearProjectSnapshot(
       stateName: issue.state?.name ?? "",
       labels: issue.labels.nodes.map((label) => label.name),
       milestoneId: issue.projectMilestone?.id ?? null,
+      priority: typeof issue.priority === "number" ? issue.priority : 0,
       blockedBy: blockersFrom(issue.inverseRelations?.nodes),
     })),
   };

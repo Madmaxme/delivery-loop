@@ -7,7 +7,7 @@
  */
 
 export type ShipAction = "ship" | "continue" | "sweep";
-export type DeliveryMode = "ground" | "build" | "land" | "pipeline" | "sweep" | "audit" | "ship";
+export type DeliveryMode = "ground" | "build" | "land" | "pipeline" | "sweep" | "align" | "audit" | "ship";
 
 export type DeliveryPlan = {
   runtime: DeliveryRuntime;
@@ -34,6 +34,7 @@ const MODES = new Set<DeliveryMode>([
   "land",
   "pipeline",
   "sweep",
+  "align",
   "audit",
   "ship",
 ]);
@@ -144,7 +145,7 @@ export function planDeliveryInvocation(input: {
 
   const project = projectParts.length ? projectParts.join(" ") : null;
   const localArgs: string[] = [];
-  if (mode === "sweep" || mode === "audit") {
+  if (mode === "sweep" || mode === "align" || mode === "audit") {
     if (project) localArgs.push("--project", project);
     if (surface) localArgs.push("--surface", surface);
     if (noFillGraph) localArgs.push("--no-fill-graph");

@@ -317,6 +317,8 @@ export type ProjectPack = {
     shipped?: string;
     hold?: string;
     backlog?: string;
+    /** Backlog status that a machine filer used before intake. Alignment moves those machine cards to intake. */
+    machineBacklog?: string;
     closed?: string[];
   };
   /**

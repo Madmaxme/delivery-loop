@@ -38,7 +38,7 @@ import { findConnector } from "../connectors/catalog.js";
 import { ensureAwsSession } from "../engine/aws-session.js";
 import { writeCredentialSummary } from "../engine/credential-log.js";
 import { assertReferencedCredentials, credentialAuditFailed, formatCredentialAudit, inspectCredentials } from "../engine/credentials.js";
-import { auditEligibility, deliver, deliveryExitCode, needsNextPage, repoCheckoutDir, ship, shipSweep, sweep, type TicketResult } from "../engine/loop.js";
+import { alignOpenTickets, auditEligibility, deliver, deliveryExitCode, needsNextPage, repoCheckoutDir, ship, shipSweep, sweep, type TicketResult } from "../engine/loop.js";
 export { validateStageReceipt, type StageVerifyInput } from "../engine/loop.js";
 export type { StageVerificationReceipt } from "../adapters/types.js";
 import { shipInvocationDeps } from "./ship-deps.js";
@@ -690,11 +690,24 @@ function dispatchOrRun(mode: string, argv: string[]): void {
   await ensureAwsSession(process.env);
   const deps = {
     pack,
-    ...(await adaptersFor(pack, mode === "sweep" ? "sweep" : "deliver")),
+    ...(await adaptersFor(pack, mode === "sweep" || mode === "align" ? "sweep" : "deliver")),
     cwd: process.cwd(),
     project: plan.project,
     pageStartedAtMs: Number.isFinite(started) && started > 0 ? started : null,
   };
+  if (mode === "align") {
+    return alignOpenTickets(deps)
+      .then(() => {
+        console.log(JSON.stringify({ aligned: true }));
+      })
+      .catch((error: unknown) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      })
+      .finally(() => {
+        writeCredentialSummary();
+      });
+  }
   if (mode === "sweep") {
     return sweep(deps)
       .then((results) => {
@@ -1008,11 +1021,11 @@ if (isCli) {
       process.exit(1);
     }
     console.log("design-check ok");
-  } else if (command === "sweep" || command === "audit" || command === "deliver" || command === "ground" || command === "ship") {
+  } else if (command === "sweep" || command === "align" || command === "audit" || command === "deliver" || command === "ground" || command === "ship") {
     dispatchOrRun(command === "deliver" ? "pipeline" : command, argv.slice(1));
   } else {
     console.error(
-      "Usage: delivery-loop init|update|connector add <name>|design-check --catalog <file>|claim-emit|ticket-claims|design-compare|quality-trace|audit|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
+      "Usage: delivery-loop init|update|connector add <name>|design-check --catalog <file>|claim-emit|ticket-claims|design-compare|quality-trace|audit|align|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
     );
     process.exit(command ? 1 : 0);
   }
