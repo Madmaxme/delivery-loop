@@ -8,7 +8,6 @@ import {
 } from "../engine/linear-harness-policy.js";
 import {
   DEFAULT_WORKER_HTTP_MAX_WAIT_MS,
-  DEFAULT_WORKER_HTTP_POLL_MS,
   type WorkerHttpHeaders,
   type WorkerHttpRequest,
   type WorkerHttpStatusStore,
@@ -214,6 +213,20 @@ function classifyHttpResult(parsed: unknown): WorkerResult | null {
   return { status: "failed", text: `http worker status ${result.status}` };
 }
 
+function workerWaitStartedMs(parsed: unknown, fallback: number): number {
+  const record = parsed && typeof parsed === "object" ? parsed as { requestedAt?: unknown } : null;
+  const stamped = typeof record?.requestedAt === "string" ? Date.parse(record.requestedAt) : NaN;
+  return Number.isFinite(stamped) ? stamped : fallback;
+}
+
+function workerStillRunning(parsed: unknown, now: number, started: number, maxWaitMs: number): WorkerResult {
+  if (now - workerWaitStartedMs(parsed, started) >= maxWaitMs) {
+    return { status: "failed", text: "http worker join exceeded maxWaitMs" };
+  }
+  const result = workerResultFromStatusBody(parsed);
+  return { status: "running", text: result?.text ?? "" };
+}
+
 function statusOf(error: unknown): number | undefined {
   if (!error || typeof error !== "object") return undefined;
   const value = (error as { httpStatus?: unknown }).httpStatus;
@@ -265,10 +278,8 @@ export function httpWorker(opts: {
 }): WorkerAdapter {
   const fetchImpl = opts.fetch ?? fetch;
   const env = opts.env ?? process.env;
-  const pollMs = opts.pollMs ?? DEFAULT_WORKER_HTTP_POLL_MS;
   const maxWaitMs = opts.maxWaitMs ?? DEFAULT_WORKER_HTTP_MAX_WAIT_MS;
   const nowMs = opts.nowMs ?? Date.now;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const modelId = opts.model?.trim() || "";
   const note = opts.credentialNote;
   return {
@@ -390,65 +401,54 @@ export function httpWorker(opts: {
       const url = workerHttpStatusUrl(opts.statusUrl ?? "", runId);
       const storePath = opts.statusStore ? workerHttpStorePath(opts.statusStore.path, runId) : "";
       const started = nowMs();
-      for (;;) {
-        if (opts.statusStore && opts.files) {
-          const read = await opts.files.read({
-            repo: opts.statusStore.repo,
-            branch: opts.statusStore.branch,
-            path: storePath,
-          });
-          if (read.status < 200 || read.status > 299) {
-            return { status: "failed", text: `http worker status failed: ${read.status}` };
-          }
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(read.text);
-          } catch {
-            return { status: "failed", text: "http worker status is not a result" };
-          }
-          const stored = classifyHttpResult(parsed);
-          if (stored) return stored;
-          if (nowMs() - started >= maxWaitMs) {
-            return { status: "failed", text: "http worker join exceeded maxWaitMs" };
-          }
-          const remaining = maxWaitMs - (nowMs() - started);
-          await sleep(Math.min(pollMs, remaining));
-          continue;
-        }
-        const preview = await resolveHeaderMap(opts.statusHeaders, opts.token, env, opts.tokens);
-        const response = await credentialFetch(
-          preview.slot,
-          "worker-http-status",
-          async () => {
-            const auth = await resolveHeaderMap(opts.statusHeaders, opts.token, env, opts.tokens);
-            return fetchImpl(url, { headers: auth.headers });
-          },
-          note ?? noteCredential,
-          undefined,
-          headerReacquire(opts.statusHeaders, env, opts.tokens),
-        );
-        if (!response.ok) {
-          await response.text().catch(() => undefined);
-          return { status: "failed", text: `http worker status failed: ${response.status}` };
+      if (opts.statusStore && opts.files) {
+        const read = await opts.files.read({
+          repo: opts.statusStore.repo,
+          branch: opts.statusStore.branch,
+          path: storePath,
+        });
+        if (read.status < 200 || read.status > 299) {
+          return { status: "failed", text: `http worker status failed: ${read.status}` };
         }
         let parsed: unknown;
         try {
-          parsed = await response.json();
+          parsed = JSON.parse(read.text);
         } catch {
           return { status: "failed", text: "http worker status is not a result" };
         }
-        const result = workerResultFromStatusBody(parsed);
-        if (!result) return { status: "failed", text: "http worker status is not a result" };
-        if (!HTTP_PENDING.has(result.status)) {
-          if (result.status === "finished" || result.status === "failed") return result;
-          return { status: "failed", text: `http worker status ${result.status}` };
-        }
-        if (nowMs() - started >= maxWaitMs) {
-          return { status: "failed", text: "http worker join exceeded maxWaitMs" };
-        }
-        const remaining = maxWaitMs - (nowMs() - started);
-        await sleep(Math.min(pollMs, remaining));
+        const stored = classifyHttpResult(parsed);
+        if (stored) return stored;
+        return workerStillRunning(parsed, nowMs(), started, maxWaitMs);
       }
+      const preview = await resolveHeaderMap(opts.statusHeaders, opts.token, env, opts.tokens);
+      const response = await credentialFetch(
+        preview.slot,
+        "worker-http-status",
+        async () => {
+          const auth = await resolveHeaderMap(opts.statusHeaders, opts.token, env, opts.tokens);
+          return fetchImpl(url, { headers: auth.headers });
+        },
+        note ?? noteCredential,
+        undefined,
+        headerReacquire(opts.statusHeaders, env, opts.tokens),
+      );
+      if (!response.ok) {
+        await response.text().catch(() => undefined);
+        return { status: "failed", text: `http worker status failed: ${response.status}` };
+      }
+      let parsed: unknown;
+      try {
+        parsed = await response.json();
+      } catch {
+        return { status: "failed", text: "http worker status is not a result" };
+      }
+      const result = workerResultFromStatusBody(parsed);
+      if (!result) return { status: "failed", text: "http worker status is not a result" };
+      if (!HTTP_PENDING.has(result.status)) {
+        if (result.status === "finished" || result.status === "failed") return result;
+        return { status: "failed", text: `http worker status ${result.status}` };
+      }
+      return workerStillRunning(parsed, nowMs(), started, maxWaitMs);
     },
   };
 }

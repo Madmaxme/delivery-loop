@@ -33,6 +33,7 @@ export const FAILURE_REASON_CODES = [
   "sha-mismatch",
   "contract-drift",
   "journey-failed",
+  "proof-timeout",
 ] as const;
 
 export type FailureGate = (typeof FAILURE_GATES)[number];

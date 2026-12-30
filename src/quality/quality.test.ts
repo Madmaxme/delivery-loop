@@ -41,6 +41,17 @@ describe("quality failure trace", () => {
     assert.equal(records[0]?.expected, "Book a wash");
     assert.throws(() => parseFailureTraceText("Continue"), /not JSON/);
     assert.throws(() => parseFailureTraceText(JSON.stringify([{ gate: "design-compare" }])), /unknown or missing/);
+    const timedOut = parseFailureTraceText(writeFailureTrace([{
+      gate: "device-proof",
+      adapter: "device-proof",
+      reasonCode: "proof-timeout",
+      claim: "operator-app",
+      expected: "agent verdict ok",
+      actual: "proof run exceeded the wait",
+      sha: "aaa111",
+      repo: "operator-app",
+    }]));
+    assert.equal(timedOut[0]?.reasonCode, "proof-timeout");
   });
 
   it("keeps a behavior-proof record beside an empty passing trace", () => {

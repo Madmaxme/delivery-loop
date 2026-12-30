@@ -402,13 +402,17 @@ describe("adapters", () => {
       baseRef: "main",
       model: { id: "model-4.7" },
     });
+    const pending = await worker.join(started.runId);
+    assert.equal(pending.status, "running");
+    const still = await worker.join(started.runId);
+    assert.equal(still.status, "running");
     const joined = await worker.join(started.runId);
     assert.equal(joined.status, "finished");
     assert.equal(joined.branch, "cursor/api-1");
     assert.equal(joined.head, "abc");
     assert.equal(joined.text, "done");
     assert.equal(joined.branches?.[0]?.branch, "cursor/api-1");
-    assert.deepEqual(sleeps, [1000, 1000]);
+    assert.deepEqual(sleeps, []);
     assert.equal(urls.at(-1), "https://host.example/status?run=req-1");
     assert.deepEqual(rec.lines(), [
       "credential slot=worker-http endpoint=worker-http-start status=202",
@@ -437,10 +441,13 @@ describe("adapters", () => {
       },
       fetch: async (_url, init) => {
         if (init?.method === "POST") return jsonResponse({}, 200);
-        return jsonResponse({ status: "running", text: "" });
+        return jsonResponse({ status: "running", text: "", requestedAt: "1970-01-01T00:00:00.000Z" });
       },
     });
     const started = await worker.start({ prompt: "go", repoUrl: "https://github.com/acme/api", baseRef: "main" });
+    const waiting = await worker.join(started.runId);
+    assert.equal(waiting.status, "running");
+    now = 2500;
     const joined = await worker.join(started.runId);
     assert.equal(joined.status, "failed");
     assert.equal(joined.text, "http worker join exceeded maxWaitMs");
@@ -621,6 +628,10 @@ describe("adapters", () => {
       baseRef: "main",
       requestedAt: "2026-11-10T22:00:00.000Z",
     });
+    const pending = await worker.join(started.runId);
+    assert.equal(pending.status, "running");
+    const running = await worker.join(started.runId);
+    assert.equal(running.status, "running");
     const joined = await worker.join(started.runId);
     assert.equal(joined.status, "finished");
     assert.equal(joined.head, "h");
