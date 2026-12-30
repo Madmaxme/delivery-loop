@@ -4243,6 +4243,34 @@ describe("loop", () => {
     );
   });
 
+  it("lands an open pull request when nothing has merged yet", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.pack = { ...pack, branchTemplate: "cursor/{issue}-{repo}" };
+    let starts = 0;
+    let merges = 0;
+    env.deps.worker.start = async () => {
+      starts += 1;
+      return { runId: "run-1" };
+    };
+    env.deps.forge.squashMerge = async () => {
+      merges += 1;
+      return MERGED_SHA;
+    };
+    env.deps.forge.listPullRequests = async (input) =>
+      input.repoUrl.endsWith("/api")
+        ? [listedPull({ number: 4, branch: input.head, base: input.base, state: "open", headSha: OPEN_SHA })]
+        : [];
+    env.deps.forge.mergeability = async () => ({ state: "clean", headSha: OPEN_SHA });
+    await seedWorkOrder(env, audit("api"));
+    const result = await runTicket(
+      env.deps,
+      ticket({ comments: [{ body: audit("api") }] }),
+    );
+    assert.equal(result.outcome, "landed");
+    assert.equal(starts, 0);
+    assert.equal(merges, 1);
+  });
+
   it("lands an open pull request when another repo is already merged", async () => {
     const env = harness(BUILDABLE);
     const board = surfaceBoard(env);

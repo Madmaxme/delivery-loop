@@ -3506,7 +3506,7 @@ async function findTicketPulls(
     if (mergedRow?.mergedSha) merged.push({ ...mergedRow, repo });
     if (openRow) open.push({ ...openRow, repo });
   }
-  if (merged.length === 0) return null;
+  if (merged.length === 0 && open.length === 0) return null;
   const named = recordedLandRepos(deps, ticket);
   if (named) {
     for (const name of named) {
